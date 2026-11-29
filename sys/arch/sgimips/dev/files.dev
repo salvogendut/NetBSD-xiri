@@ -24,8 +24,13 @@ attach	dpclock at mainbus
 file	arch/sgimips/dev/dpclock.c	dpclock
 
 device	dsclock
-attach	dsclock at mainbus 
+attach	dsclock at mainbus
 file	arch/sgimips/dev/dsclock.c	dsclock
+
+# Indy VINO video capture (GIO-region ASIC at 0x1f080000).
+device	vino: videobus
+attach	vino at mainbus
+file	arch/sgimips/dev/vino.c		vino
 
 device	crime
 attach	crime at mainbus

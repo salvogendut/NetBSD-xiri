@@ -225,6 +225,10 @@ wsmouse*	at zsms? mux 0
 # I/O Controller -- IP22/24
 ioc0		at mainbus0 addr 0x1fbd9800
 
+# VINO video capture -- Indy only (match probes the revision register)
+vino0		at mainbus0 addr 0x1f080000
+video*		at videobus?
+
 # IOC's parallel port
 pi1ppc0		at hpc0 offset ? 
 options 	PI1PPC_INDY_ACK_HACK	# Indy hardware bug workaround.

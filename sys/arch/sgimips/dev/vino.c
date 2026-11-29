@@ -1,0 +1,554 @@
+/*	$NetBSD$	*/
+
+/*
+ * Driver for the SGI VINO (Video In, No Out) capture ASIC on the Indy.
+ *
+ * VINO is an integrated GIO-bus video capture engine: a programmable
+ * descriptor-chain DMA controller fed by either the Philips SAA7191 decoder
+ * (analog composite / S-video) or the digital IndyCam (through the CDMC on
+ * channel A's D1 input).  This driver captures 640x480 UYVY frames from the
+ * digital input into host memory and hands them to the video(4) layer, so a
+ * native NetBSD process can read SGI IndyCam / test-pattern frames through
+ * /dev/video0.
+ *
+ * Only channel A is driven, interleaving even and odd fields into one frame,
+ * matching the register programming the IRIX 6.5 VINO driver uses.
+ */
+
+#include <sys/cdefs.h>
+__KERNEL_RCSID(0, "$NetBSD$");
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/device.h>
+#include <sys/kmem.h>
+#include <sys/bus.h>
+#include <sys/intr.h>
+#include <sys/kthread.h>
+#include <sys/mutex.h>
+#include <sys/condvar.h>
+
+#include <machine/autoconf.h>
+#include <machine/machtype.h>
+
+#include <dev/video_if.h>
+
+#include <sgimips/dev/vinoreg.h>
+
+/* Capture geometry.  UYVY (YUV 4:2:2), two bytes per pixel. */
+#define	VINO_WIDTH	640
+#define	VINO_HEIGHT	480
+#define	VINO_BPP	2
+#define	VINO_STRIDE	(VINO_WIDTH * VINO_BPP)
+#define	VINO_FRAMESZ	(VINO_STRIDE * VINO_HEIGHT)
+#define	VINO_NPAGES	(VINO_FRAMESZ / PAGE_SIZE)	/* 150 at 4K pages */
+#define	VINO_NDESC	(VINO_NPAGES + 1)		/* + terminating STOP */
+
+struct vino_softc {
+	device_t		sc_dev;
+	bus_space_tag_t		sc_st;
+	bus_space_handle_t	sc_sh;
+	bus_dma_tag_t		sc_dmat;
+	void			*sc_ih;
+
+	device_t		sc_videodev;
+
+	/* Frame buffer: VINO DMAs captured pixels here (coherent mapping). */
+	bus_dmamap_t		sc_fb_map;
+	bus_dma_segment_t	sc_fb_segs[VINO_NPAGES];
+	int			sc_fb_nsegs;
+	uint8_t			*sc_fb;
+
+	/* Descriptor table: one 32-bit page pointer per frame-buffer page. */
+	bus_dmamap_t		sc_dt_map;
+	bus_dma_segment_t	sc_dt_seg;
+	uint32_t		*sc_dt;		/* kva */
+	bus_addr_t		sc_dt_pa;	/* physical, for VINO */
+
+	bool			sc_running;
+	int			sc_frameno;
+	int			sc_fields;	/* fields since last frame */
+
+	/* Frame hand-off from the interrupt to the delivery thread.  The
+	 * video(4) stream lock is adaptive, so it must never be taken in hard
+	 * interrupt context: on a uniprocessor the interrupt can preempt
+	 * read() while it holds that lock and then spin on it forever. */
+	kmutex_t		sc_lock;	/* spin, IPL_VM */
+	kcondvar_t		sc_cv;
+	lwp_t			*sc_thread;
+	bool			sc_frame_ready;
+};
+
+static int	vino_match(device_t, cfdata_t, void *);
+static void	vino_attach(device_t, device_t, void *);
+static int	vino_intr(void *);
+static void	vino_thread(void *);
+static void	vino_reset(struct vino_softc *);
+static int	vino_alloc_dma(struct vino_softc *);
+static void	vino_arm(struct vino_softc *);
+
+/* video(4) hardware interface. */
+static int	vino_open(void *, int);
+static void	vino_close(void *);
+static const char *vino_get_devname(void *);
+static const char *vino_get_businfo(void *);
+static int	vino_enum_format(void *, uint32_t, struct video_format *);
+static int	vino_get_format(void *, struct video_format *);
+static int	vino_set_format(void *, struct video_format *);
+static int	vino_try_format(void *, struct video_format *);
+static int	vino_enum_input(void *, uint32_t, struct video_input *);
+static int	vino_get_input(void *, struct video_input *);
+static int	vino_set_input(void *, struct video_input *);
+static int	vino_start_transfer(void *);
+static int	vino_stop_transfer(void *);
+static int	vino_get_framerate(void *, struct video_fract *);
+static int	vino_set_framerate(void *, struct video_fract *);
+
+CFATTACH_DECL_NEW(vino, sizeof(struct vino_softc),
+    vino_match, vino_attach, NULL, NULL);
+
+static const struct video_hw_if vino_hw_if = {
+	.open = vino_open,
+	.close = vino_close,
+	.get_devname = vino_get_devname,
+	.get_businfo = vino_get_businfo,
+	.enum_format = vino_enum_format,
+	.get_format = vino_get_format,
+	.set_format = vino_set_format,
+	.try_format = vino_try_format,
+	.enum_input = vino_enum_input,
+	.get_input = vino_get_input,
+	.set_input = vino_set_input,
+	.start_transfer = vino_start_transfer,
+	.stop_transfer = vino_stop_transfer,
+	.get_framerate = vino_get_framerate,
+	.set_framerate = vino_set_framerate,
+};
+
+#define	VINO_READ(sc, r)	bus_space_read_4((sc)->sc_st, (sc)->sc_sh, (r))
+#define	VINO_WRITE(sc, r, v)	bus_space_write_4((sc)->sc_st, (sc)->sc_sh, (r), (v))
+
+static int
+vino_match(device_t parent, cfdata_t cf, void *aux)
+{
+	struct mainbus_attach_args *ma = aux;
+	bus_space_handle_t sh;
+	uint32_t rev;
+
+	if (mach_type != MACH_SGI_IP22)
+		return 0;
+	if (ma->ma_addr != 0x1f080000)
+		return 0;
+
+	/* The window is VINO on the Indy and the EISA bus on the Indigo2;
+	 * probe the revision register to tell them apart (VINO reads 0xb0). */
+	if (bus_space_map(normal_memt, ma->ma_addr, VINO_REG_SIZE, 0, &sh) != 0)
+		return 0;
+	rev = bus_space_read_4(normal_memt, sh, VINO_REV_ID);
+	bus_space_unmap(normal_memt, sh, VINO_REG_SIZE);
+
+	if ((rev & 0xf0) != 0xb0)
+		return 0;
+
+	return 1;
+}
+
+static void
+vino_attach(device_t parent, device_t self, void *aux)
+{
+	struct vino_softc *sc = device_private(self);
+	struct mainbus_attach_args *ma = aux;
+	uint32_t rev;
+
+	sc->sc_dev = self;
+	sc->sc_st = normal_memt;
+	sc->sc_dmat = &sgimips_default_bus_dma_tag;
+
+	if (bus_space_map(sc->sc_st, ma->ma_addr, VINO_REG_SIZE, 0,
+	    &sc->sc_sh) != 0) {
+		aprint_error(": unable to map registers\n");
+		return;
+	}
+
+	rev = VINO_READ(sc, VINO_REV_ID);
+	aprint_normal(": SGI VINO rev %u\n", rev & 0x0f);
+
+	vino_reset(sc);
+
+	if (vino_alloc_dma(sc) != 0) {
+		aprint_error_dev(self, "unable to allocate DMA memory\n");
+		return;
+	}
+
+	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_VM);
+	cv_init(&sc->sc_cv, "vinofrm");
+	if (kthread_create(PRI_NONE, 0, NULL, vino_thread, sc,
+	    &sc->sc_thread, "%s", device_xname(self)) != 0) {
+		aprint_error_dev(self, "unable to create delivery thread\n");
+		return;
+	}
+
+	/* VINO's field interrupt is IOC LOCAL1 bit 6 = interrupt level 14. */
+	sc->sc_ih = cpu_intr_establish(14, IPL_VM, vino_intr, sc);
+	if (sc->sc_ih == NULL) {
+		aprint_error_dev(self, "unable to establish interrupt\n");
+		return;
+	}
+
+	aprint_normal_dev(self, "%dx%d capture, IndyCam digital input\n",
+	    VINO_WIDTH, VINO_HEIGHT);
+
+	sc->sc_videodev = video_attach_mi(&vino_hw_if, self, sc);
+	if (sc->sc_videodev == NULL)
+		aprint_error_dev(self, "unable to attach video layer\n");
+}
+
+static void
+vino_reset(struct vino_softc *sc)
+{
+
+	/* Stop any DMA and clear all interrupt status. */
+	VINO_WRITE(sc, VINO_CONTROL, 0);
+	VINO_WRITE(sc, VINO_INTR_STATUS, 0);
+}
+
+/*
+ * Allocate the frame buffer (one coherent region, read back by the CPU) and
+ * the descriptor table (one page, read by VINO's DMA engine), and fill the
+ * descriptor table with a pointer to each 4 KB frame-buffer page followed by
+ * a terminating STOP descriptor.
+ */
+static int
+vino_alloc_dma(struct vino_softc *sc)
+{
+	int err, i, n;
+	bus_size_t off;
+
+	/* Frame buffer. */
+	err = bus_dmamem_alloc(sc->sc_dmat, VINO_FRAMESZ, PAGE_SIZE, 0,
+	    sc->sc_fb_segs, VINO_NPAGES, &sc->sc_fb_nsegs, BUS_DMA_WAITOK);
+	if (err)
+		return err;
+	err = bus_dmamem_map(sc->sc_dmat, sc->sc_fb_segs, sc->sc_fb_nsegs,
+	    VINO_FRAMESZ, (void **)&sc->sc_fb,
+	    BUS_DMA_WAITOK | BUS_DMA_COHERENT);
+	if (err)
+		goto fail_fb_free;
+	err = bus_dmamap_create(sc->sc_dmat, VINO_FRAMESZ, VINO_NPAGES,
+	    PAGE_SIZE, 0, BUS_DMA_WAITOK, &sc->sc_fb_map);
+	if (err)
+		goto fail_fb_unmap;
+	err = bus_dmamap_load(sc->sc_dmat, sc->sc_fb_map, sc->sc_fb,
+	    VINO_FRAMESZ, NULL, BUS_DMA_WAITOK);
+	if (err)
+		goto fail_fb_destroy;
+
+	/* Descriptor table (one page is plenty for 151 32-bit entries). */
+	err = bus_dmamem_alloc(sc->sc_dmat, PAGE_SIZE, PAGE_SIZE, 0,
+	    &sc->sc_dt_seg, 1, &n, BUS_DMA_WAITOK);
+	if (err)
+		goto fail_fb_unload;
+	err = bus_dmamem_map(sc->sc_dmat, &sc->sc_dt_seg, 1, PAGE_SIZE,
+	    (void **)&sc->sc_dt, BUS_DMA_WAITOK | BUS_DMA_COHERENT);
+	if (err)
+		goto fail_dt_free;
+	err = bus_dmamap_create(sc->sc_dmat, PAGE_SIZE, 1, PAGE_SIZE, 0,
+	    BUS_DMA_WAITOK, &sc->sc_dt_map);
+	if (err)
+		goto fail_dt_unmap;
+	err = bus_dmamap_load(sc->sc_dmat, sc->sc_dt_map, sc->sc_dt,
+	    PAGE_SIZE, NULL, BUS_DMA_WAITOK);
+	if (err)
+		goto fail_dt_destroy;
+	sc->sc_dt_pa = sc->sc_dt_map->dm_segs[0].ds_addr;
+
+	/* One descriptor per 4 KB frame-buffer page, in order. */
+	i = 0;
+	for (n = 0; n < sc->sc_fb_map->dm_nsegs; n++) {
+		bus_addr_t pa = sc->sc_fb_map->dm_segs[n].ds_addr;
+		bus_size_t len = sc->sc_fb_map->dm_segs[n].ds_len;
+		for (off = 0; off < len; off += PAGE_SIZE) {
+			if (i >= VINO_NPAGES)
+				break;
+			sc->sc_dt[i++] = (uint32_t)(pa + off) & VINO_DESC_PTR_MASK;
+		}
+	}
+	/* Terminating STOP: end DMA after the frame's last page. */
+	sc->sc_dt[i] = VINO_DESC_STOP;
+
+	return 0;
+
+fail_dt_destroy:
+	bus_dmamap_destroy(sc->sc_dmat, sc->sc_dt_map);
+fail_dt_unmap:
+	bus_dmamem_unmap(sc->sc_dmat, sc->sc_dt, PAGE_SIZE);
+fail_dt_free:
+	bus_dmamem_free(sc->sc_dmat, &sc->sc_dt_seg, 1);
+fail_fb_unload:
+	bus_dmamap_unload(sc->sc_dmat, sc->sc_fb_map);
+fail_fb_destroy:
+	bus_dmamap_destroy(sc->sc_dmat, sc->sc_fb_map);
+fail_fb_unmap:
+	bus_dmamem_unmap(sc->sc_dmat, sc->sc_fb, VINO_FRAMESZ);
+fail_fb_free:
+	bus_dmamem_free(sc->sc_dmat, sc->sc_fb_segs, sc->sc_fb_nsegs);
+	return err;
+}
+
+/*
+ * Program channel A and enable DMA to capture one interleaved frame.  Mirrors
+ * the IRIX 6.5 VINO driver's register programming, less the RGB colour-space
+ * bit (we capture UYVY).  Called to start capture and to re-arm after each
+ * completed frame.
+ */
+static void
+vino_arm(struct vino_softc *sc)
+{
+	uint32_t ctrl;
+
+	/* Point the descriptor walk at the start of the table. */
+	VINO_WRITE(sc, VINO_CHA(VINO_CH_DESC_TABLE_PTR), (uint32_t)sc->sc_dt_pa);
+	VINO_WRITE(sc, VINO_CHA(VINO_CH_NEXT_4_DESC), (uint32_t)sc->sc_dt_pa);
+	VINO_WRITE(sc, VINO_CHA(VINO_CH_PAGE_INDEX), 0);
+	VINO_WRITE(sc, VINO_CHA(VINO_CH_LINE_COUNT), 0);
+
+	/* Capture geometry: full 640x480, both fields, no decimation. */
+	VINO_WRITE(sc, VINO_CHA(VINO_CH_ALPHA), 0xff);
+	VINO_WRITE(sc, VINO_CHA(VINO_CH_CLIP_START), VINO_CLIP(0, 1, 2));
+	VINO_WRITE(sc, VINO_CHA(VINO_CH_CLIP_END),
+	    VINO_CLIP(VINO_WIDTH - 1, VINO_HEIGHT / 2, VINO_HEIGHT / 2));
+	VINO_WRITE(sc, VINO_CHA(VINO_CH_FRAME_RATE), 0x1fff);
+	VINO_WRITE(sc, VINO_CHA(VINO_CH_LINE_SIZE), VINO_STRIDE - 8);
+	VINO_WRITE(sc, VINO_CHA(VINO_CH_FIFO_THRESHOLD), 0x180);
+
+	/* Clear stale interrupt status (write 0 in a bit to clear it). */
+	VINO_WRITE(sc, VINO_INTR_STATUS, ~VINO_ISR_MASK);
+
+	/* Digital IndyCam input, interleave fields, field+desc interrupts,
+	 * then enable DMA. */
+	ctrl = VINO_CTRL_A_FIELD_INT | VINO_CTRL_A_FIFO_INT |
+	    VINO_CTRL_A_DESC_INT | VINO_CTRL_A_INTERLEAVE | VINO_CTRL_A_SYNC |
+	    VINO_CTRL_A_SELECT_D1 | VINO_CTRL_A_DMA_EN;
+	VINO_WRITE(sc, VINO_CONTROL, ctrl);
+}
+
+static int
+vino_intr(void *arg)
+{
+	struct vino_softc *sc = arg;
+	uint32_t isr;
+
+	isr = VINO_READ(sc, VINO_INTR_STATUS) & VINO_ISR_MASK;
+	if (isr == 0)
+		return 0;
+
+	/* Acknowledge the pending bits (write 0 in a bit to clear it). */
+	VINO_WRITE(sc, VINO_INTR_STATUS, ~isr);
+
+	if (!sc->sc_running) {
+		/* Capture stopped while a re-arm was in flight. */
+		VINO_WRITE(sc, VINO_CONTROL, 0);
+		return 1;
+	}
+
+	/* Each interleaved frame is two fields (even rows, then odd rows) into
+	 * the shared frame buffer.  The capture clips a few lines short of the
+	 * terminating STOP descriptor, so completion is end-of-field driven:
+	 * hand up one frame every second field. */
+	if ((isr & VINO_ISR_A_EOF) != 0) {
+		if (++sc->sc_fields >= 2) {
+			sc->sc_fields = 0;
+			/* One frame per arm: stop DMA so the buffer is stable
+			 * while it is handed up and the pump is idle meanwhile. */
+			VINO_WRITE(sc, VINO_CONTROL, 0);
+			mutex_enter(&sc->sc_lock);
+			sc->sc_frame_ready = true;
+			cv_signal(&sc->sc_cv);
+			mutex_exit(&sc->sc_lock);
+		}
+	}
+
+	return 1;
+}
+
+
+/*
+ * Delivery thread: waits for the interrupt to mark a frame complete, then
+ * hands it to video(4) from thread context, where taking the stream's
+ * adaptive mutex is legal.
+ */
+static void
+vino_thread(void *arg)
+{
+	struct vino_softc *sc = arg;
+	struct video_payload payload;
+
+	for (;;) {
+		mutex_enter(&sc->sc_lock);
+		while (!sc->sc_frame_ready)
+			cv_wait(&sc->sc_cv, &sc->sc_lock);
+		sc->sc_frame_ready = false;
+		mutex_exit(&sc->sc_lock);
+
+		if (!sc->sc_running)
+			continue;
+
+		payload.data = sc->sc_fb;
+		payload.size = VINO_FRAMESZ;
+		payload.frameno = sc->sc_frameno;
+		payload.end_of_frame = true;
+		sc->sc_frameno ^= 1;
+		video_submit_payload(sc->sc_videodev, &payload);
+
+		/* The interrupt stopped DMA after the frame; capture the next
+		 * one now that this buffer has been copied out. */
+		if (sc->sc_running)
+			vino_arm(sc);
+	}
+}
+
+/* ---- video(4) hardware interface ---- */
+
+static int
+vino_open(void *addr, int flags)
+{
+	return 0;
+}
+
+static void
+vino_close(void *addr)
+{
+	struct vino_softc *sc = addr;
+
+	if (sc->sc_running)
+		vino_stop_transfer(sc);
+}
+
+static const char *
+vino_get_devname(void *addr)
+{
+	return "vino";
+}
+
+static const char *
+vino_get_businfo(void *addr)
+{
+	return "mainbus";
+}
+
+static void
+vino_fill_format(struct video_format *fmt)
+{
+	fmt->pixel_format = VIDEO_FORMAT_UYVY;
+	fmt->width = VINO_WIDTH;
+	fmt->height = VINO_HEIGHT;
+	fmt->aspect_x = 4;
+	fmt->aspect_y = 3;
+	fmt->sample_size = VINO_FRAMESZ;
+	fmt->stride = VINO_STRIDE;
+	fmt->color.primaries = VIDEO_COLOR_PRIMARIES_UNSPECIFIED;
+	fmt->color.gamma_function = VIDEO_GAMMA_FUNCTION_UNSPECIFIED;
+	fmt->color.matrix_coeff = VIDEO_MATRIX_COEFF_UNSPECIFIED;
+	fmt->interlace_flags = VIDEO_INTERLACE_ON;
+	fmt->priv = 0;
+}
+
+static int
+vino_enum_format(void *addr, uint32_t index, struct video_format *fmt)
+{
+	if (index != 0)
+		return EINVAL;
+	vino_fill_format(fmt);
+	return 0;
+}
+
+static int
+vino_get_format(void *addr, struct video_format *fmt)
+{
+	vino_fill_format(fmt);
+	return 0;
+}
+
+static int
+vino_set_format(void *addr, struct video_format *fmt)
+{
+	vino_fill_format(fmt);
+	return 0;
+}
+
+static int
+vino_try_format(void *addr, struct video_format *fmt)
+{
+	vino_fill_format(fmt);
+	return 0;
+}
+
+static int
+vino_enum_input(void *addr, uint32_t index, struct video_input *vi)
+{
+	if (index != 0)
+		return EINVAL;
+	strlcpy(vi->name, "IndyCam", sizeof(vi->name));
+	vi->index = index;
+	vi->type = VIDEO_INPUT_TYPE_CAMERA;
+	vi->audiomask = 0;
+	vi->tuner_index = 0;
+	vi->standards = 0;
+	vi->status = 0;
+	return 0;
+}
+
+static int
+vino_get_input(void *addr, struct video_input *vi)
+{
+	return vino_enum_input(addr, 0, vi);
+}
+
+static int
+vino_set_input(void *addr, struct video_input *vi)
+{
+	if (vi->index != 0)
+		return EINVAL;
+	return vino_enum_input(addr, 0, vi);
+}
+
+static int
+vino_start_transfer(void *addr)
+{
+	struct vino_softc *sc = addr;
+
+	if (sc->sc_running)
+		return 0;
+	sc->sc_frameno = 0;
+	sc->sc_fields = 0;
+	sc->sc_running = true;
+	vino_arm(sc);
+	return 0;
+}
+
+static int
+vino_stop_transfer(void *addr)
+{
+	struct vino_softc *sc = addr;
+
+	sc->sc_running = false;
+	VINO_WRITE(sc, VINO_CONTROL, 0);
+	VINO_WRITE(sc, VINO_INTR_STATUS, ~VINO_ISR_MASK);
+	return 0;
+}
+
+static int
+vino_get_framerate(void *addr, struct video_fract *fract)
+{
+	fract->numerator = 1;
+	fract->denominator = 30;
+	return 0;
+}
+
+static int
+vino_set_framerate(void *addr, struct video_fract *fract)
+{
+	fract->numerator = 1;
+	fract->denominator = 30;
+	return 0;
+}
