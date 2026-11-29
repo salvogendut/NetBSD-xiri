@@ -2531,8 +2531,11 @@ video_buffer_alloc(void)
 {
 	struct video_buffer *vb;
 
-	vb = kmem_alloc(sizeof(*vb), KM_SLEEP);
-	vb->vb_buf = kmem_alloc(sizeof(*vb->vb_buf), KM_SLEEP);
+	/* Zero both: videoread() waits while vb->busy is non-zero and
+	 * video_stream_enqueue() skips a buffer whose flags claim it is
+	 * already queued, so stale allocator contents hang the reader. */
+	vb = kmem_zalloc(sizeof(*vb), KM_SLEEP);
+	vb->vb_buf = kmem_zalloc(sizeof(*vb->vb_buf), KM_SLEEP);
 	return vb;
 }
 
