@@ -41,7 +41,8 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #define	VINO_BPP	2
 #define	VINO_STRIDE	(VINO_WIDTH * VINO_BPP)
 #define	VINO_FRAMESZ	(VINO_STRIDE * VINO_HEIGHT)
-#define	VINO_NPAGES	(VINO_FRAMESZ / PAGE_SIZE)	/* 150 at 4K pages */
+#define	VINO_DMA_PAGE	4096	/* bytes addressed by one VINO descriptor */
+#define	VINO_NPAGES	(VINO_FRAMESZ / VINO_DMA_PAGE)	/* one descriptor per device page */
 #define	VINO_NDESC	(VINO_NPAGES + 1)		/* + terminating STOP */
 
 struct vino_softc {
@@ -243,6 +244,13 @@ vino_alloc_dma(struct vino_softc *sc)
 	if (err)
 		goto fail_fb_destroy;
 
+	/* The clip window leaves some scan lines untouched by DMA.
+	 * Initialize them to studio-range black in UYVY (Cb Y Cr Y). */
+	for (size_t k = 0; k < VINO_FRAMESZ; k += 2) {
+		sc->sc_fb[k] = 128;
+		sc->sc_fb[k + 1] = 16;
+	}
+
 	/* Descriptor table (one page is plenty for 151 32-bit entries). */
 	err = bus_dmamem_alloc(sc->sc_dmat, PAGE_SIZE, PAGE_SIZE, 0,
 	    &sc->sc_dt_seg, 1, &n, BUS_DMA_WAITOK);
@@ -267,7 +275,7 @@ vino_alloc_dma(struct vino_softc *sc)
 	for (n = 0; n < sc->sc_fb_map->dm_nsegs; n++) {
 		bus_addr_t pa = sc->sc_fb_map->dm_segs[n].ds_addr;
 		bus_size_t len = sc->sc_fb_map->dm_segs[n].ds_len;
-		for (off = 0; off < len; off += PAGE_SIZE) {
+		for (off = 0; off < len; off += VINO_DMA_PAGE) {
 			if (i >= VINO_NPAGES)
 				break;
 			sc->sc_dt[i++] = (uint32_t)(pa + off) & VINO_DESC_PTR_MASK;
