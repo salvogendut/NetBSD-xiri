@@ -10,6 +10,7 @@
 #include <sys/vnode.h>
 #include <miscfs/specfs/specdev.h>
 
+#include <arch/sgimips/dev/vinoio.h>
 #include <compat/irix_o32/irix_vino.h>
 
 struct irix_vino_query {
@@ -26,6 +27,51 @@ CTASSERT(sizeof(struct irix_vino_info) == 32);
 struct irix_vino_control {
 	int32_t id, value, node;
 };
+
+struct irix_vino_nodes {
+	int32_t source, drain;
+};
+
+struct irix_vino_setup {
+	struct irix_vino_nodes nodes;
+	int32_t channel, format, timing;
+};
+
+CTASSERT(sizeof(struct irix_vino_nodes) == 8);
+CTASSERT(sizeof(struct irix_vino_setup) == 20);
+
+static int
+irix_vino_connection(file_t *fp, unsigned long cmd, void *arg)
+{
+	struct irix_vino_setup sg = { 0 };
+	struct vino_route route = { 0 };
+	int error;
+
+	error = copyin(arg, &sg, cmd == IRIX_VINO_SETUP ? sizeof(sg) :
+	    sizeof(sg.nodes));
+	if (error)
+		return error;
+	if (sg.nodes.source != 0)
+		return EOPNOTSUPP;	/* only the digital input is wired */
+	if (cmd == IRIX_VINO_DESTROY) {
+		route.drain = sg.nodes.drain;
+		return (*fp->f_ops->fo_ioctl)(fp, VINOIOC_DISCONNECT, &route);
+	}
+
+	route.channel = sg.channel;
+	error = (*fp->f_ops->fo_ioctl)(fp, VINOIOC_CONNECT, &route);
+	if (error)
+		return error == EBUSY ? EINVAL : error;
+	sg.nodes.drain = route.drain;
+	sg.channel = route.channel;
+	sg.format = 0;		/* digital IndyCam */
+	sg.timing = 0;		/* NTSC */
+	error = copyout(&sg, arg, sizeof(sg));
+	if (error)
+		(void)(*fp->f_ops->fo_ioctl)(fp, VINOIOC_DISCONNECT,
+		    &route);
+	return error;
+}
 
 static int
 irix_vino_control(file_t *fp, unsigned long cmd, void *arg)
@@ -110,6 +156,12 @@ irix_vino_ioctl(int fd, unsigned long cmd, void *arg, register_t *rval)
 		goto release;
 
 	switch (cmd) {
+	case IRIX_VINO_SETUP:
+	case IRIX_VINO_DESTROY:
+		error = irix_vino_connection(fp, cmd, arg);
+		if (error == 0)
+			*rval = 0;
+		break;
 	case IRIX_VID_GETBOARDINFO:
 		error = copyin(arg, &query, sizeof(query));
 		if (error == 0) {

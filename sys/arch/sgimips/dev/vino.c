@@ -37,6 +37,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <dev/video_if.h>
 
 #include <sgimips/dev/vinoreg.h>
+#include <sgimips/dev/vinoio.h>
 
 /* Capture geometry.  UYVY (YUV 4:2:2), two bytes per pixel. */
 #define	VINO_WIDTH	640
@@ -57,6 +58,9 @@ struct vino_softc {
 
 	device_t		sc_videodev;
 	bool			sc_indycam;
+	bool			sc_control_open;
+	struct vino_route	sc_routes[2];	/* zero cookie marks a free drain */
+	uint64_t		sc_route_cookie;
 	kmutex_t		sc_i2c_lock;	/* serialize camera controls */
 
 	/* Frame buffer: VINO DMAs captured pixels here (coherent mapping). */
@@ -684,9 +688,78 @@ vinoctl_open(dev_t dev, int flags, int fmt, struct lwp *l)
 	if (dv == NULL)
 		return ENXIO;
 	sc = device_private(dv);
-	error = sc->sc_videodev == NULL ? ENXIO : 0;
+	if (sc->sc_videodev == NULL) {
+		device_release(dv);
+		return ENXIO;
+	}
+	mutex_enter(&sc->sc_lock);
+	if (sc->sc_control_open)
+		error = EBUSY;
+	else {
+		sc->sc_control_open = true;
+		error = 0;
+	}
+	mutex_exit(&sc->sc_lock);
 	device_release(dv);
 	return error;
+}
+
+static int
+vinoctl_close(dev_t dev, int flags, int fmt, struct lwp *l)
+{
+	device_t dv = device_find_by_driver_unit_acquire("vino", minor(dev));
+	struct vino_softc *sc;
+
+	if (dv == NULL)
+		return ENXIO;
+	sc = device_private(dv);
+	mutex_enter(&sc->sc_lock);
+	memset(sc->sc_routes, 0, sizeof(sc->sc_routes));
+	sc->sc_control_open = false;
+	mutex_exit(&sc->sc_lock);
+	device_release(dv);
+	return 0;
+}
+
+/* Route negotiation precedes buffer registration and does not start DMA. */
+static int
+vinoctl_route(struct vino_softc *sc, u_long cmd, void *data)
+{
+	struct vino_route *r = data;
+	int channel, drain, free_drain = -1;
+	unsigned used = 0;
+
+	KASSERT(mutex_owned(&sc->sc_lock));
+	if (cmd == VINOIOC_DISCONNECT) {
+		drain = r->drain;
+		if (drain < 0 || drain >= __arraycount(sc->sc_routes))
+			return EINVAL;
+		if (r->cookie == 0 || r->cookie == sc->sc_routes[drain].cookie)
+			sc->sc_routes[drain].cookie = 0;
+		return 0;
+	}
+	if (!sc->sc_indycam)
+		return ENXIO;
+	channel = r->channel;
+	if (channel < 0 || channel > 2)
+		return EINVAL;
+	for (drain = 0; drain < __arraycount(sc->sc_routes); drain++) {
+		if (sc->sc_routes[drain].cookie != 0)
+			used |= 1U << sc->sc_routes[drain].channel;
+		else if (free_drain < 0)
+			free_drain = drain;
+	}
+	if (channel == 2)
+		channel = (used & 1) != 0;
+	if (free_drain < 0 || (used & (1U << channel)))
+		return EBUSY;
+	if (++sc->sc_route_cookie == 0)
+		++sc->sc_route_cookie;
+	r->channel = channel;
+	r->drain = free_drain;
+	r->cookie = sc->sc_route_cookie;
+	sc->sc_routes[free_drain] = *r;
+	return 0;
 }
 
 static int
@@ -698,6 +771,17 @@ vinoctl_ioctl(dev_t dev, u_long cmd, void *data, int flags, struct lwp *l)
 	device_t dv;
 	int error;
 
+	if (cmd == VINOIOC_CONNECT || cmd == VINOIOC_DISCONNECT) {
+		dv = device_find_by_driver_unit_acquire("vino", minor(dev));
+		if (dv == NULL)
+			return ENXIO;
+		struct vino_softc *sc = device_private(dv);
+		mutex_enter(&sc->sc_lock);
+		error = vinoctl_route(sc, cmd, data);
+		mutex_exit(&sc->sc_lock);
+		device_release(dv);
+		return error;
+	}
 	if (cmd != VIDIOC_G_CTRL && cmd != VIDIOC_S_CTRL)
 		return ENOTTY;
 	if (cmd == VIDIOC_S_CTRL && (flags & FWRITE) == 0)
@@ -742,7 +826,7 @@ vinoctl_poll(dev_t dev, int events, struct lwp *l)
 
 const struct cdevsw vinoctl_cdevsw = {
 	.d_open = vinoctl_open,
-	.d_close = nullclose,
+	.d_close = vinoctl_close,
 	.d_read = noread,
 	.d_write = nowrite,
 	.d_ioctl = vinoctl_ioctl,

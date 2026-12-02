@@ -165,6 +165,7 @@ irix_pointer(uint32_t value)
 #include <compat/irix_o32/irix_hdsp.h>
 #include <compat/irix_o32/irix_cdrom.h>
 #include <compat/irix_o32/irix_vino.h>
+#include <compat/irix_o32/irix_dms.h>
 #include <compat/irix_o32/irix_usema.h>
 
 static void irix_prda_sigmask(struct lwp *);
@@ -3255,6 +3256,21 @@ irix_ioctl(struct lwp *l, const void *args, register_t *rval)
 
 	CTASSERT(sizeof(available) == sizeof(foreign_count));
 	switch (SCARG(uap, command)) {
+	case IRIX_DMS_ADD_POLL:
+	case IRIX_DMS_DEL_POLL:
+	case IRIX_DMS_CHECK_ABI:
+	case IRIX_DMS_VERSION:
+	case IRIX_DMS_POOL_CREATE:
+	case IRIX_DMS_POOL_MAP:
+	case IRIX_DMS_POOL_ATTACH:
+	case IRIX_DMS_BLOCK_ALLOC:
+	case IRIX_DMS_BLOCK_ATTACH:
+	case IRIX_DMS_BLOCK_MAP:
+	case IRIX_DMS_BLOCK_RELEASE:
+		return irix_dms_ioctl(SCARG(uap, fd), SCARG(uap, command),
+		    SCARG(uap, data), rval);
+	case IRIX_VINO_SETUP:
+	case IRIX_VINO_DESTROY:
 	case IRIX_VID_GETBOARDINFO:
 	case IRIX_VINO_GETCONTROL:
 	case IRIX_VINO_SETCONTROL:
@@ -5618,11 +5634,19 @@ compat_irix_o32_modcmd(modcmd_t cmd, void *arg)
 			irix_hdsp_events_fini();
 			return error;
 		}
-		error = exec_add(irix_o32_execsw, __arraycount(irix_o32_execsw));
+		error = irix_dms_init();
 		if (error) {
 			irix_usema_fini();
 			irix_hdsp_events_fini();
+			return error;
+		}
+		error = exec_add(irix_o32_execsw, __arraycount(irix_o32_execsw));
+		if (error) {
+			irix_dms_fini();
+			irix_usema_fini();
+			irix_hdsp_events_fini();
 		} else {
+			irix_dms_resume();
 			irix_usema_resume();
 			irix_hdsp_events_resume();
 		}
@@ -5636,11 +5660,19 @@ compat_irix_o32_modcmd(modcmd_t cmd, void *arg)
 			irix_usema_resume();
 			return error;
 		}
-		error = exec_remove(irix_o32_execsw, __arraycount(irix_o32_execsw));
+		error = irix_dms_quiesce();
 		if (error) {
 			irix_hdsp_events_resume();
 			irix_usema_resume();
+			return error;
+		}
+		error = exec_remove(irix_o32_execsw, __arraycount(irix_o32_execsw));
+		if (error) {
+			irix_dms_resume();
+			irix_hdsp_events_resume();
+			irix_usema_resume();
 		} else {
+			irix_dms_fini();
 			irix_usema_fini();
 			irix_hdsp_events_fini();
 		}
