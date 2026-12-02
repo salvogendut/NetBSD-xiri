@@ -74,7 +74,18 @@ irix_vino_connection(file_t *fp, unsigned long cmd, void *arg)
 }
 
 static int
-irix_vino_control(file_t *fp, unsigned long cmd, void *arg)
+irix_vino_write_access(struct vnode *vp)
+{
+	int error;
+
+	vn_lock(vp, LK_SHARED | LK_RETRY);
+	error = VOP_ACCESS(vp, VWRITE, curlwp->l_cred);
+	VOP_UNLOCK(vp);
+	return error;
+}
+
+static int
+irix_vino_control(file_t *fp, unsigned long cmd, void *arg, bool camera)
 {
 	struct irix_vino_control sg;
 	struct v4l2_control vc = { 0 };
@@ -87,6 +98,15 @@ irix_vino_control(file_t *fp, unsigned long cmd, void *arg)
 	if (sg.node != 0)	/* digital source */
 		return EOPNOTSUPP;
 	switch (sg.id) {
+	case 15:	/* Digital input switch: 0 = IndyCam, 1 = CCIR 601 */
+		if (!set || sg.value != 0)
+			return EOPNOTSUPP;
+		if (!camera)
+			return ENXIO;
+		/* Native capture is already wired to this input. Apply the
+		 * same write-access check as the adjustable camera controls. */
+		return (fp->f_flag & FWRITE) ? 0 :
+		    irix_vino_write_access(fp->f_vnode);
 	case 100:
 		vc.id = V4L2_CID_AUTOGAIN;
 		break;
@@ -106,9 +126,7 @@ irix_vino_control(file_t *fp, unsigned long cmd, void *arg)
 		 * caller's write access to this vnode before each hardware
 		 * change. Keep the open file's flags intact. */
 		struct vnode *vp = fp->f_vnode;
-		vn_lock(vp, LK_SHARED | LK_RETRY);
-		error = VOP_ACCESS(vp, VWRITE, curlwp->l_cred);
-		VOP_UNLOCK(vp);
+		error = irix_vino_write_access(vp);
 		if (error == 0)
 			error = VOP_IOCTL(vp, VIDIOC_S_CTRL, &vc, FWRITE,
 			    curlwp->l_cred);
@@ -174,7 +192,7 @@ irix_vino_ioctl(int fd, unsigned long cmd, void *arg, register_t *rval)
 		break;
 	case IRIX_VINO_GETCONTROL:
 	case IRIX_VINO_SETCONTROL:
-		error = irix_vino_control(fp, cmd, arg);
+		error = irix_vino_control(fp, cmd, arg, camera);
 		if (error == 0)
 			*rval = 0;
 		break;
