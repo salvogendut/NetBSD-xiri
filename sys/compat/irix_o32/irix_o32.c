@@ -3256,6 +3256,7 @@ irix_ioctl(struct lwp *l, const void *args, register_t *rval)
 
 	CTASSERT(sizeof(available) == sizeof(foreign_count));
 	switch (SCARG(uap, command)) {
+	case XIRI_DMS_FOR_PEER:
 	case IRIX_DMS_FIFO_CREATE:
 	case IRIX_DMS_FIFO_ATTACH:
 	case IRIX_DMS_FIFO_ENQ:

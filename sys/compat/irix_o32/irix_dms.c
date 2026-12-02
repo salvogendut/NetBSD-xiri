@@ -11,7 +11,12 @@
 #include <sys/proc.h>
 #include <sys/select.h>
 #include <sys/rwlock.h>
+#include <sys/domain.h>
+#include <sys/protosw.h>
+#include <sys/socket.h>
+#include <sys/socketvar.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/systm.h>
 
 #include <uvm/uvm_extern.h>
@@ -66,6 +71,7 @@ struct dms_watch {
 };
 
 struct dms_file {
+	bool supervisor;
 	struct dms_watch watches[DMS_SLOTS];
 	struct dms_fifo *fifo;
 	struct dms_frame received[DMS_SLOTS];
@@ -201,13 +207,12 @@ release_fifo(struct dms_fifo *q)
 }
 
 static int
-fifo_attach(struct dms_file *f, bool create, void *arg)
+fifo_attach(struct dms_file *f, bool create, void *arg, uid_t uid)
 {
 	/* dmFifoCreate/Attach exchange an id, capacity, extra record bytes
 	 * and seven caller options. The fixed entry header occupies 128 bytes. */
 	uint32_t req[10];
 	struct dms_fifo *q;
-	uid_t uid = kauth_cred_geteuid(curlwp->l_cred);
 	unsigned size, charge;
 	int error;
 
@@ -371,7 +376,7 @@ out:
 }
 
 static int
-pool_request(struct dms_file *f, bool create, void *arg)
+pool_request(struct dms_file *f, bool create, void *arg, uid_t uid)
 {
 	struct dms_params req;
 	struct dms_pool *p;
@@ -411,13 +416,13 @@ pool_request(struct dms_file *f, bool create, void *arg)
 		p->params.pages = size / PAGE_SIZE;
 		p->object = uao_create(size, 0);
 		p->params.reserved = 0;
-		p->uid = kauth_cred_geteuid(curlwp->l_cred);
+		p->uid = uid;
 		reserved_bytes += size;
 		LIST_INSERT_HEAD(&pools, p, link);
 		req = p->params;
 	} else {
 		p = find_pool(req.id);
-		if (p == NULL || p->uid != kauth_cred_geteuid(curlwp->l_cred)) {
+		if (p == NULL || p->uid != uid) {
 			error = EINVAL;
 			goto out;
 		}
@@ -542,7 +547,7 @@ out:
 /* dmClientAddPoll registers a pool and a minimum number of free bytes
  * on a separate DMS descriptor. Multiple pools can wake one client. */
 static int
-watch_request(struct dms_file *f, u_long cmd, void *arg)
+watch_request(struct dms_file *f, u_long cmd, void *arg, uid_t uid)
 {
 	uint32_t request[2];
 	struct dms_pool *p;
@@ -556,7 +561,7 @@ watch_request(struct dms_file *f, u_long cmd, void *arg)
 	p = find_pool(request[0]);
 	q = p == NULL ? find_fifo(request[0]) : NULL;
 	if ((p == NULL && q == NULL) ||
-	    (p != NULL ? p->uid : q->uid) != kauth_cred_geteuid(curlwp->l_cred)) {
+	    (p != NULL ? p->uid : q->uid) != uid) {
 		error = EINVAL;
 		goto out;
 	}
@@ -641,6 +646,82 @@ dms_poll(file_t *fp, int events)
 	return ready;
 }
 
+/* Root opens minor 1 and passes the descriptor to the boot service. Each
+ * operation takes its identity from a connected local stream. Neither a
+ * numeric uid nor an earlier client's identity is accepted from userspace. */
+static int
+peer_request(void *arg)
+{
+	struct {
+		uint32_t peerfd, target, command, argument;
+	} req;
+	struct socket *so;
+	struct sockopt opt;
+	struct unpcbid peer;
+	struct dms_file *f;
+	struct dms_pool *p;
+	struct dms_fifo *q;
+	file_t *fp;
+	void *data;
+	int error;
+
+	if ((error = copyin(arg, &req, sizeof(req))) != 0)
+		return error;
+	if ((error = fd_getsock(req.peerfd, &so)) != 0)
+		return error;
+	if (so->so_type != SOCK_STREAM ||
+	    so->so_proto->pr_domain->dom_family != AF_LOCAL) {
+		fd_putfile(req.peerfd);
+		return EINVAL;
+	}
+	sockopt_init(&opt, SOL_LOCAL, LOCAL_PEEREID, sizeof(peer));
+	error = sogetopt(so, &opt);
+	if (!error)
+		error = sockopt_get(&opt, &peer, sizeof(peer));
+	sockopt_destroy(&opt);
+	fd_putfile(req.peerfd);
+	if (error)
+		return error;
+	if (req.command == XIRI_DMS_CHECK_ID) {
+		rw_enter(&lock, RW_READER);
+		p = find_pool(req.argument);
+		q = find_fifo(req.argument);
+		error = (p != NULL && p->uid == peer.unp_euid) ||
+		    (q != NULL && q->uid == peer.unp_euid) ? 0 : EACCES;
+		rw_exit(&lock);
+		return error;
+	}
+	if ((fp = fd_getfile(req.target)) == NULL)
+		return EBADF;
+	f = fp->f_data;
+	if (fp->f_ops != &dms_ops || f->supervisor) {
+		error = ENOTTY;
+		goto out;
+	}
+	data = (void *)(uintptr_t)req.argument;
+	switch (req.command) {
+	case IRIX_DMS_FIFO_CREATE:
+	case IRIX_DMS_FIFO_ATTACH:
+		error = fifo_attach(f, req.command == IRIX_DMS_FIFO_CREATE,
+		    data, peer.unp_euid);
+		break;
+	case IRIX_DMS_POOL_CREATE:
+	case IRIX_DMS_POOL_ATTACH:
+		error = pool_request(f, req.command == IRIX_DMS_POOL_CREATE,
+		    data, peer.unp_euid);
+		break;
+	case IRIX_DMS_ADD_POLL:
+	case IRIX_DMS_DEL_POLL:
+		error = watch_request(f, req.command, data, peer.unp_euid);
+		break;
+	default:
+		error = EINVAL;
+	}
+out:
+	fd_putfile(req.target);
+	return error;
+}
+
 int
 irix_dms_ioctl(int fd, unsigned long cmd, uint32_t raw, register_t *rval)
 {
@@ -659,10 +740,17 @@ irix_dms_ioctl(int fd, unsigned long cmd, uint32_t raw, register_t *rval)
 	}
 	f = fp->f_data;
 	*rval = 0;
+	if (f->supervisor || cmd == XIRI_DMS_FOR_PEER) {
+		error = f->supervisor && cmd == XIRI_DMS_FOR_PEER ?
+		    peer_request(arg) : EACCES;
+		fd_putfile(fd);
+		return error;
+	}
+	uid_t uid = kauth_cred_geteuid(curlwp->l_cred);
 	switch (cmd) {
 	case IRIX_DMS_FIFO_CREATE:
 	case IRIX_DMS_FIFO_ATTACH:
-		error = fifo_attach(f, cmd == IRIX_DMS_FIFO_CREATE, arg);
+		error = fifo_attach(f, cmd == IRIX_DMS_FIFO_CREATE, arg, uid);
 		break;
 	case IRIX_DMS_FIFO_ENQ:
 	case IRIX_DMS_FIFO_DEQ:
@@ -680,11 +768,11 @@ irix_dms_ioctl(int fd, unsigned long cmd, uint32_t raw, register_t *rval)
 		break;
 	case IRIX_DMS_ADD_POLL:
 	case IRIX_DMS_DEL_POLL:
-		error = watch_request(f, cmd, arg);
+		error = watch_request(f, cmd, arg, uid);
 		break;
 	case IRIX_DMS_POOL_CREATE:
 	case IRIX_DMS_POOL_ATTACH:
-		error = pool_request(f, cmd == IRIX_DMS_POOL_CREATE, arg);
+		error = pool_request(f, cmd == IRIX_DMS_POOL_CREATE, arg, uid);
 		break;
 	case IRIX_DMS_POOL_MAP:
 		error = select_pool(f, arg);
@@ -784,14 +872,18 @@ dms_open(dev_t dev, int flags, int fmt, struct lwp *l)
 	file_t *fp;
 	int fd, error;
 
-	if (minor(dev) != 0)
+	if (minor(dev) > 1)
 		return ENXIO;
+	if (minor(dev) == 1 && kauth_authorize_generic(l->l_cred,
+	    KAUTH_GENERIC_ISSUSER, NULL) != 0)
+		return EACCES;
 	if ((flags & (FREAD | FWRITE)) != (FREAD | FWRITE))
 		return EACCES;
 	if ((error = fd_allocfile(&fp, &fd)) != 0)
 		return error;
 	f = kmem_zalloc(sizeof(*f), KM_SLEEP);
 	f->mapped = DMS_NO_MAP;
+	f->supervisor = minor(dev) == 1;
 	rw_enter(&lock, RW_WRITER);
 	if (stopping) {
 		rw_exit(&lock);
