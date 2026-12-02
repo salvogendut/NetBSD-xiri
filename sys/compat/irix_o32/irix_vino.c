@@ -1,0 +1,142 @@
+/* SGI Indy VINO 32-bit device queries used by the video server. */
+#include <sys/param.h>
+#include <sys/conf.h>
+#include <sys/device.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
+#include <sys/proc.h>
+#include <sys/systm.h>
+#include <sys/videoio.h>
+#include <sys/vnode.h>
+#include <miscfs/specfs/specdev.h>
+
+#include <compat/irix_o32/irix_vino.h>
+
+struct irix_vino_query {
+	uint32_t board, buffer, length;
+};
+
+struct irix_vino_info {
+	char name[16];
+	uint32_t size, unit, flags, version;
+};
+CTASSERT(sizeof(struct irix_vino_query) == 12);
+CTASSERT(sizeof(struct irix_vino_info) == 32);
+
+struct irix_vino_control {
+	int32_t id, value, node;
+};
+
+static int
+irix_vino_control(file_t *fp, unsigned long cmd, void *arg)
+{
+	struct irix_vino_control sg;
+	struct v4l2_control vc = { 0 };
+	bool set = cmd == IRIX_VINO_SETCONTROL;
+	int error;
+
+	error = copyin(arg, &sg, sizeof(sg));
+	if (error)
+		return error;
+	if (sg.node != 0)	/* digital source */
+		return EOPNOTSUPP;
+	switch (sg.id) {
+	case 100:
+		vc.id = V4L2_CID_AUTOGAIN;
+		break;
+	case 102:
+		vc.id = V4L2_CID_AUTO_WHITE_BALANCE;
+		break;
+	case 105:
+		vc.id = V4L2_CID_GAIN;
+		break;
+	default:
+		return EOPNOTSUPP;
+	}
+	if (set)
+		vc.value = sg.value;
+	if (set && (fp->f_flag & FWRITE) == 0) {
+		/* SGI videod opens the control device read-only. Check the
+		 * caller's write access to this vnode before each hardware
+		 * change. Keep the open file's flags intact. */
+		struct vnode *vp = fp->f_vnode;
+		vn_lock(vp, LK_SHARED | LK_RETRY);
+		error = VOP_ACCESS(vp, VWRITE, curlwp->l_cred);
+		VOP_UNLOCK(vp);
+		if (error == 0)
+			error = VOP_IOCTL(vp, VIDIOC_S_CTRL, &vc, FWRITE,
+			    curlwp->l_cred);
+	} else {
+		error = (*fp->f_ops->fo_ioctl)(fp,
+		    set ? VIDIOC_S_CTRL : VIDIOC_G_CTRL, &vc);
+	}
+	if (error == 0 && !set) {
+		sg.value = vc.value;
+		error = copyout(&sg, arg, sizeof(sg));
+	}
+	return error == EPASSTHROUGH ? ENOTTY : error;
+}
+
+int
+irix_vino_ioctl(int fd, unsigned long cmd, void *arg, register_t *rval)
+{
+	const struct irix_vino_info info = {
+		.name = "vino",
+		.size = sizeof(info),
+		.version = 3
+	};
+	struct irix_vino_query query;
+	uint8_t status[5] = { 0 };
+	device_t vino;
+	bool camera;
+	file_t *fp;
+	int error = ENOTTY;
+
+	if ((fp = fd_getfile(fd)) == NULL)
+		return EBADF;
+	if (fp->f_type != DTYPE_VNODE || fp->f_vnode->v_type != VCHR ||
+	    major(fp->f_vnode->v_rdev) != devsw_name2chr("vinoctl", NULL, 0))
+		goto out;
+	if ((fp->f_flag & FREAD) == 0) {
+		error = EBADF;
+		goto out;
+	}
+	vino = device_find_by_driver_unit_acquire("vino",
+	    minor(fp->f_vnode->v_rdev));
+	if (vino == NULL)
+		goto out;
+	if (!prop_dictionary_get_bool(device_properties(vino), "indycam-present",
+	    &camera))
+		goto release;
+
+	switch (cmd) {
+	case IRIX_VID_GETBOARDINFO:
+		error = copyin(arg, &query, sizeof(query));
+		if (error == 0) {
+			size_t len = uimin(query.length, sizeof(info));
+			error = copyout(&info, (void *)(uintptr_t)query.buffer, len);
+			if (error == 0)
+				*rval = len;
+		}
+		break;
+	case IRIX_VINO_GETCONTROL:
+	case IRIX_VINO_SETCONTROL:
+		error = irix_vino_control(fp, cmd, arg);
+		if (error == 0)
+			*rval = 0;
+		break;
+	case IRIX_VINO_GETSTATUS:
+		/* Composite and S-video have no native capture route. The
+		 * fifth byte is the live digital-input status. */
+		status[4] = camera;
+		error = copyout(status, arg, sizeof(status));
+		if (error == 0)
+			*rval = 0;
+		break;
+	}
+release:
+	device_release(vino);
+out:
+	fd_putfile(fd);
+	return error;
+}

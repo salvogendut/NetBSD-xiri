@@ -78,6 +78,7 @@
 #include <sys/poll.h>
 #include <sys/cpu.h>
 #include <sys/domain.h>
+#include <sys/device.h>
 #include <sys/dirent.h>
 #include <sys/endian.h>
 #include <sys/malloc.h>
@@ -136,6 +137,7 @@
 #ifdef _LP64
 #include <compat/netbsd32/netbsd32.h>
 #include <compat/netbsd32/netbsd32_exec.h>
+#include <compat/netbsd32/netbsd32_syscallargs.h>
 #define IRIX_MAXUSER_ADDRESS VM_MAXUSER_ADDRESS32
 #else
 #define IRIX_MAXUSER_ADDRESS VM_MAXUSER_ADDRESS
@@ -162,6 +164,7 @@ irix_pointer(uint32_t value)
 #include <compat/irix_o32/irix_tty.h>
 #include <compat/irix_o32/irix_hdsp.h>
 #include <compat/irix_o32/irix_cdrom.h>
+#include <compat/irix_o32/irix_vino.h>
 #include <compat/irix_o32/irix_usema.h>
 
 static void irix_prda_sigmask(struct lwp *);
@@ -614,12 +617,15 @@ irix_inventory(const struct irix_o32_syssgi_args *uap, register_t *rval)
 	struct {
 		uint32_t next;
 		int32_t class, type, controller, unit, state;
-	} records[2] = {
+	} records[3] = {
 		{ .class = 3, .type = 9,	/* INV_MEMORY, INV_MAIN_MB */
 		  .state = howmany((uint64_t)physmem, (1024 * 1024) / PAGE_SIZE) },
 		{ .class = 9, .type = 5 }	/* INV_SCSI, INV_CDROM */
 	};
 	size_t count;
+	device_t vino;
+	uint32_t rev;
+	bool camera;
 
 	CTASSERT(sizeof(records[0]) == 24);
 	switch (SCARG(uap, arg1)) {
@@ -631,6 +637,22 @@ irix_inventory(const struct irix_o32_syssgi_args *uap, register_t *rval)
 		if (irix_cdrom_inventory(&records[1].controller, &records[1].unit,
 		    &records[1].state))
 			count++;
+		/* INV_VIDEO, INV_VIDEO_VINO. The revision is in bits 0..3;
+		 * bit 4 identifies the digital IndyCam accessory. */
+		vino = device_find_by_driver_unit_acquire("vino", 0);
+		if (vino != NULL) {
+			prop_dictionary_t props = device_properties(vino);
+			if (prop_dictionary_get_uint32(props, "vino-revision", &rev) &&
+			    prop_dictionary_get_bool(props, "indycam-present", &camera)) {
+				records[count].class = 12;
+				records[count].type = 3;
+				records[count].controller = 0;
+				records[count].unit = 0;
+				records[count].state = (rev & 0x0f) | (camera ? 0x10 : 0);
+				count++;
+			}
+			device_release(vino);
+		}
 		count = uimin(count, SCARG(uap, arg3) / sizeof(records[0]));
 		*rval = count * sizeof(records[0]);
 		return *rval ? copyout(records, irix_pointer(SCARG(uap, arg2)),
@@ -3233,6 +3255,12 @@ irix_ioctl(struct lwp *l, const void *args, register_t *rval)
 
 	CTASSERT(sizeof(available) == sizeof(foreign_count));
 	switch (SCARG(uap, command)) {
+	case IRIX_VID_GETBOARDINFO:
+	case IRIX_VINO_GETCONTROL:
+	case IRIX_VINO_SETCONTROL:
+	case IRIX_VINO_GETSTATUS:
+		return irix_vino_ioctl(SCARG(uap, fd), SCARG(uap, command),
+		    irix_pointer(SCARG(uap, data)), rval);
 	case IRIX_UIOCABLOCKQ:
 	case IRIX_UIOCAUNBLOCKQ:
 	case IRIX_UIOCIDADDR:
@@ -4443,6 +4471,18 @@ static struct sysent irix_o32_sysent[] = {
 	    .sy_flags = SYCALL_ARG_PTR, .sy_call = irix_sigreturn },
 	[162] = { .sy_narg = 4, .sy_argsize = sizeof(struct irix_sigaction_args),
 	    .sy_flags = SYCALL_ARG_PTR, .sy_call = irix_sigaction },
+	/* IRIX o32 and n32 iovec both use a 32-bit pointer and length. */
+#ifdef _LP64
+	[181] = { .sy_narg = 3, .sy_argsize = sizeof(struct netbsd32_readv_args),
+	    .sy_flags = SYCALL_ARG_PTR, .sy_call = (sy_call_t *)netbsd32_readv },
+	[182] = { .sy_narg = 3, .sy_argsize = sizeof(struct netbsd32_writev_args),
+	    .sy_flags = SYCALL_ARG_PTR, .sy_call = (sy_call_t *)netbsd32_writev },
+#else
+	[181] = { .sy_narg = 3, .sy_argsize = sizeof(struct sys_readv_args),
+	    .sy_flags = SYCALL_ARG_PTR, .sy_call = (sy_call_t *)sys_readv },
+	[182] = { .sy_narg = 3, .sy_argsize = sizeof(struct sys_writev_args),
+	    .sy_flags = SYCALL_ARG_PTR, .sy_call = (sy_call_t *)sys_writev },
+#endif
 	[0] = { .sy_call = irix_o32_nosys },
 	[1] = {
 		.sy_narg = 1,
@@ -4873,7 +4913,7 @@ static const char * const irix_o32_syscallnames[__arraycount(irix_o32_sysent)] =
 	[10] = "unlink", [79] = "rmdir", [115] = "symlink", [30] = "utime", [235] = "utimets",
 	[174] = "statvfs", [175] = "fstatvfs",
 	[201] = "statvfs64", [202] = "fstatvfs64",
-	[0] = "unsupported", [1] = "exit", [3] = "read", [4] = "write",
+	[0] = "unsupported", [1] = "exit", [3] = "read", [4] = "write", [181] = "readv", [182] = "writev",
 	[37] = "kill", [88] = "sigreturn", [162] = "sigaction",
 	[5] = "open", [6] = "close", [12] = "chdir", [17] = "break", [24] = "getuid",
 	[39] = "pgrpsys", [40] = "syssgi",
@@ -4934,6 +4974,8 @@ irix_o32_syscall(struct lwp *l, uint32_t status, uint32_t cause, vaddr_t pc)
 	case 1002: code = 2; break;
 	case 1003: code = 3; break;
 	case 1004: code = 4; break;
+	case 1181: code = 181; break;
+	case 1182: code = 182; break;
 	case 1005: code = 5; break;
 	case 1006: code = 6; break;
 	case 1008: code = 8; break;
