@@ -28,6 +28,8 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/intr.h>
 #include <sys/kthread.h>
 #include <sys/mutex.h>
+#include <sys/poll.h>
+#include <sys/select.h>
 #include <sys/condvar.h>
 
 #include <machine/autoconf.h>
@@ -59,6 +61,10 @@ struct vino_softc {
 	device_t		sc_videodev;
 	bool			sc_indycam;
 	bool			sc_control_open;
+	uint32_t		sc_event_mask;
+	uint64_t		sc_watched_route;
+	bool			sc_capture_ready;
+	struct selinfo		sc_capture_sel;
 	struct vino_route	sc_routes[2];	/* zero cookie marks a free drain */
 	uint64_t		sc_route_cookie;
 	kmutex_t		sc_i2c_lock;	/* serialize camera controls */
@@ -260,6 +266,7 @@ vino_attach(device_t parent, device_t self, void *aux)
 		return;
 	}
 
+	selinit(&sc->sc_capture_sel);
 	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_VM);
 	cv_init(&sc->sc_cv, "vinofrm");
 	if (kthread_create(PRI_NONE, 0, NULL, vino_thread, sc,
@@ -493,6 +500,12 @@ vino_thread(void *arg)
 		payload.end_of_frame = true;
 		sc->sc_frameno ^= 1;
 		video_submit_payload(sc->sc_videodev, &payload);
+		mutex_enter(&sc->sc_lock);
+		if (sc->sc_watched_route && (sc->sc_event_mask & VINO_EVENT_FRAME)) {
+			sc->sc_capture_ready = true;
+			selnotify(&sc->sc_capture_sel, POLLIN | POLLRDNORM, NOTE_SUBMIT);
+		}
+		mutex_exit(&sc->sc_lock);
 
 		/* The interrupt stopped DMA after the frame; capture the next
 		 * one now that this buffer has been copied out. */
@@ -715,6 +728,8 @@ vinoctl_close(dev_t dev, int flags, int fmt, struct lwp *l)
 	sc = device_private(dv);
 	mutex_enter(&sc->sc_lock);
 	memset(sc->sc_routes, 0, sizeof(sc->sc_routes));
+	sc->sc_watched_route = 0;
+	sc->sc_capture_ready = false;
 	sc->sc_control_open = false;
 	mutex_exit(&sc->sc_lock);
 	device_release(dv);
@@ -734,8 +749,13 @@ vinoctl_route(struct vino_softc *sc, u_long cmd, void *data)
 		drain = r->drain;
 		if (drain < 0 || drain >= __arraycount(sc->sc_routes))
 			return EINVAL;
-		if (r->cookie == 0 || r->cookie == sc->sc_routes[drain].cookie)
+		if (r->cookie == 0 || r->cookie == sc->sc_routes[drain].cookie) {
+			if (sc->sc_watched_route == sc->sc_routes[drain].cookie) {
+				sc->sc_watched_route = 0;
+				sc->sc_capture_ready = false;
+			}
 			sc->sc_routes[drain].cookie = 0;
+		}
 		return 0;
 	}
 	if (!sc->sc_indycam)
@@ -771,13 +791,43 @@ vinoctl_ioctl(dev_t dev, u_long cmd, void *data, int flags, struct lwp *l)
 	device_t dv;
 	int error;
 
-	if (cmd == VINOIOC_CONNECT || cmd == VINOIOC_DISCONNECT) {
+	if (cmd == VINOIOC_CONNECT || cmd == VINOIOC_DISCONNECT ||
+	    cmd == VINOIOC_SETEVENTMASK || cmd == VINOIOC_GETEVENTS ||
+	    cmd == VINOIOC_WATCH_CAPTURE) {
 		dv = device_find_by_driver_unit_acquire("vino", minor(dev));
 		if (dv == NULL)
 			return ENXIO;
 		struct vino_softc *sc = device_private(dv);
 		mutex_enter(&sc->sc_lock);
-		error = vinoctl_route(sc, cmd, data);
+		error = 0;
+		switch (cmd) {
+		case VINOIOC_SETEVENTMASK:
+			sc->sc_event_mask = *(uint32_t *)data;
+			break;
+		case VINOIOC_WATCH_CAPTURE: {
+			int drain = *(int *)data;
+			if (drain == -1)
+				sc->sc_watched_route = 0;
+			else if ((unsigned)drain >= __arraycount(sc->sc_routes) ||
+			    sc->sc_routes[drain].cookie == 0) {
+				error = EINVAL;
+				break;
+			} else
+				sc->sc_watched_route = sc->sc_routes[drain].cookie;
+			sc->sc_capture_ready = false;
+			break;
+		}
+		case VINOIOC_GETEVENTS: {
+			struct vino_events *ev = data;
+			ev->mask = sc->sc_event_mask;
+			ev->pending = sc->sc_capture_ready ? ev->mask & VINO_EVENT_FRAME : 0;
+			sc->sc_capture_ready = false;
+			break;
+		}
+		default:
+			error = vinoctl_route(sc, cmd, data);
+			break;
+		}
 		mutex_exit(&sc->sc_lock);
 		device_release(dv);
 		return error;
@@ -820,8 +870,22 @@ vinoctl_ioctl(dev_t dev, u_long cmd, void *data, int flags, struct lwp *l)
 static int
 vinoctl_poll(dev_t dev, int events, struct lwp *l)
 {
-	/* No control events are currently generated. */
-	return 0;
+	device_t dv = device_find_by_driver_unit_acquire("vino", minor(dev));
+	int revents = 0;
+
+	if (dv == NULL)
+		return POLLHUP;
+	struct vino_softc *sc = device_private(dv);
+	mutex_enter(&sc->sc_lock);
+	if (events & (POLLIN | POLLRDNORM)) {
+		if (sc->sc_capture_ready && (sc->sc_event_mask & VINO_EVENT_FRAME))
+			revents = events & (POLLIN | POLLRDNORM);
+		else
+			selrecord(l, &sc->sc_capture_sel);
+	}
+	mutex_exit(&sc->sc_lock);
+	device_release(dv);
+	return revents;
 }
 
 const struct cdevsw vinoctl_cdevsw = {

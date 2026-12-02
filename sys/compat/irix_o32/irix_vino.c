@@ -132,6 +132,7 @@ irix_vino_ioctl(int fd, unsigned long cmd, void *arg, register_t *rval)
 		.version = 3
 	};
 	struct irix_vino_query query;
+	struct vino_events events;
 	uint8_t status[5] = { 0 };
 	device_t vino;
 	bool camera;
@@ -175,6 +176,22 @@ irix_vino_ioctl(int fd, unsigned long cmd, void *arg, register_t *rval)
 	case IRIX_VINO_SETCONTROL:
 		error = irix_vino_control(fp, cmd, arg);
 		if (error == 0)
+			*rval = 0;
+		break;
+	case XIRI_VINO_WATCH_CAPTURE:
+	case IRIX_VINO_SETEVENTMASK:
+		error = copyin(arg, &events.mask, sizeof(events.mask));
+		if (!error)
+			error = (*fp->f_ops->fo_ioctl)(fp, cmd == IRIX_VINO_SETEVENTMASK ?
+			    VINOIOC_SETEVENTMASK : VINOIOC_WATCH_CAPTURE, &events.mask);
+		if (!error)
+			*rval = 0;
+		break;
+	case IRIX_VINO_GETEVENTS:
+		error = (*fp->f_ops->fo_ioctl)(fp, VINOIOC_GETEVENTS, &events);
+		if (!error)
+			error = copyout(&events, arg, sizeof(events));
+		if (!error)
 			*rval = 0;
 		break;
 	case IRIX_VINO_GETSTATUS:

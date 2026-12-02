@@ -671,6 +671,32 @@ irix_o32_syssgi(struct lwp *l, const void *args, register_t *rval)
 	switch (SCARG(uap, request)) {
 	case 5: /* SGI_INVENT */
 		return irix_inventory(uap, rval);
+	case 130: { /* SGI_GET_UST, used by dmGetUST */
+		struct bintime uptime, boot;
+		struct timespec ts;
+		struct timeval now;
+		struct { int32_t sec, usec; } wall;
+		uint64_t ust;
+		int error;
+
+		binuptime(&uptime);
+		bintime2timespec(&uptime, &ts);
+		ust = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+		if (SCARG(uap, arg2) != 0) {
+			getbinboottime(&boot);
+			bintime_add(&boot, &uptime);
+			bintime2timeval(&boot, &now);
+			if (now.tv_sec < INT32_MIN || now.tv_sec > INT32_MAX)
+				return EOVERFLOW;
+			wall.sec = now.tv_sec;
+			wall.usec = now.tv_usec;
+		}
+		error = copyout(&ust, irix_pointer(SCARG(uap, arg1)), sizeof(ust));
+		if (!error && SCARG(uap, arg2) != 0)
+			error = copyout(&wall, irix_pointer(SCARG(uap, arg2)), sizeof(wall));
+		*rval = 0;
+		return error;
+	}
 	case 109: { /* SGI_FDHI: one beyond the highest currently open fd. */
 		filedesc_t *fdp = l->l_proc->p_fd;
 
@@ -3281,6 +3307,9 @@ irix_ioctl(struct lwp *l, const void *args, register_t *rval)
 	case IRIX_VID_GETBOARDINFO:
 	case IRIX_VINO_GETCONTROL:
 	case IRIX_VINO_SETCONTROL:
+	case XIRI_VINO_WATCH_CAPTURE:
+	case IRIX_VINO_SETEVENTMASK:
+	case IRIX_VINO_GETEVENTS:
 	case IRIX_VINO_GETSTATUS:
 		return irix_vino_ioctl(SCARG(uap, fd), SCARG(uap, command),
 		    irix_pointer(SCARG(uap, data)), rval);
@@ -3313,7 +3342,8 @@ irix_ioctl(struct lwp *l, const void *args, register_t *rval)
 		return irix_pty_winsize(l, uap, rval);
 	/* Keep all translations explicit. Never
 	 * interpret foreign direction/length bits as a native ioctl command. */
-	if (SCARG(uap, command) != 0x4004730aU) /* IRIX_SIOCNREAD */
+	if (SCARG(uap, command) != 0x4004730aU && /* IRIX_SIOCNREAD */
+	    SCARG(uap, command) != 0x4004667fU)   /* IRIX_FIONREAD */
 		return irix_tty_ioctl(l, SCARG(uap, fd), SCARG(uap, command),
 		    SCARG(uap, data), rval);
 	fp = fd_getfile(SCARG(uap, fd));
