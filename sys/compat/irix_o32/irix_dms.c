@@ -271,6 +271,35 @@ out:
 	return error;
 }
 
+/* dmFifoNfilled counts samples, including records that carry several
+ * samples or none. The fourth header word holds the record's count. */
+static int
+fifo_samples(struct dms_file *f, register_t *rval)
+{
+	uint64_t total = 0;
+	int error = 0;
+
+	rw_enter(&lock, RW_READER);
+	struct dms_fifo *q = f->fifo;
+	if (q == NULL) {
+		error = EINVAL;
+	} else {
+		const unsigned stride = fifo_stride(q);
+		for (unsigned i = 0; i < q->used; i++) {
+			uint32_t count;
+			unsigned slot = (q->head + i) % q->capacity;
+			memcpy(&count, q->data + slot * stride + 12, sizeof(count));
+			total += count;
+		}
+		if (total > INT_MAX)
+			error = EOVERFLOW;
+		else
+			*rval = total;
+	}
+	rw_exit(&lock);
+	return error;
+}
+
 static int
 fifo_transfer(struct dms_file *f, unsigned long cmd, void *arg)
 {
@@ -757,6 +786,9 @@ irix_dms_ioctl(int fd, unsigned long cmd, uint32_t raw, register_t *rval)
 	case IRIX_DMS_FIFO_GETUSER:
 	case IRIX_DMS_FIFO_SETUSER:
 		error = fifo_transfer(f, cmd, arg);
+		break;
+	case IRIX_DMS_FIFO_NFILLED:
+		error = fifo_samples(f, rval);
 		break;
 	case IRIX_DMS_CHECK_ABI:
 		error = copyin(arg, sizes, sizeof(sizes));

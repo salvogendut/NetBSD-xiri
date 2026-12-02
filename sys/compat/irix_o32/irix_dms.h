@@ -14,6 +14,7 @@
 #define IRIX_DMS_FIFO_DEQ	0x64660205U
 #define IRIX_DMS_FIFO_GETUSER	0x64660206U
 #define IRIX_DMS_FIFO_SETUSER	0x64660207U
+#define IRIX_DMS_FIFO_NFILLED	0x64660208U
 /* Xiri local video service extension, only on the supervisor descriptor. */
 #define XIRI_DMS_FOR_PEER	0x78640001U
 #define XIRI_DMS_CHECK_ID	0x78640002U

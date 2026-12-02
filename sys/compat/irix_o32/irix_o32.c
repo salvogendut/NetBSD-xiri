@@ -3288,6 +3288,7 @@ irix_ioctl(struct lwp *l, const void *args, register_t *rval)
 	case IRIX_DMS_FIFO_ENQ:
 	case IRIX_DMS_FIFO_DEQ:
 	case IRIX_DMS_FIFO_GETUSER:
+	case IRIX_DMS_FIFO_NFILLED:
 	case IRIX_DMS_FIFO_SETUSER:
 	case IRIX_DMS_ADD_POLL:
 	case IRIX_DMS_DEL_POLL:
