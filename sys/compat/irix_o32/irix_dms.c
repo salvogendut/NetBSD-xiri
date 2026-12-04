@@ -1,6 +1,7 @@
 /* IRIX digital-media shared frame pools. The control file is a clone. */
 #include <sys/param.h>
 #include <sys/conf.h>
+#include <sys/callout.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
@@ -19,7 +20,7 @@
 #include <sys/un.h>
 #include <sys/systm.h>
 
-#include <uvm/uvm_extern.h>
+#include <uvm/uvm.h>
 #include <compat/irix_o32/irix_dms.h>
 
 #define DMS_NO_MAP	(-1)
@@ -88,6 +89,71 @@ static krwlock_t lock;
 static unsigned files, reserved_bytes, next_id;
 static devmajor_t cmajor;
 static bool stopping;
+
+/* The IRIX /dev/mmem clock minor exports only a zeroed anonymous page.
+ * The kernel owns one wired mapping. File mappings retain their own object
+ * references even after libil closes its descriptor. */
+static struct uvm_object *clock_object;
+static vaddr_t clock_address;
+static callout_t clock_tick;
+static kmutex_t clock_lock;
+
+static void
+clock_update(void *unused)
+{
+	struct timespec now;
+
+	mutex_enter(&clock_lock);
+	nanouptime(&now);
+	volatile uint32_t *counter = (void *)(clock_address + IRIX_CLOCK_OFFSET);
+	*counter = (uint32_t)now.tv_sec * 1000000U + now.tv_nsec / 1000;
+	if (atomic_load_relaxed(&clock_object->uo_refs) > 1)
+		callout_schedule(&clock_tick, 1);
+	mutex_exit(&clock_lock);
+}
+
+static int
+clock_mmap(file_t *fp, off_t *offp, size_t size, int prot, int *flagsp,
+    int *advicep, struct uvm_object **uobjp, int *maxprotp)
+{
+	int error = 0;
+
+	if (*offp != 0 || size != (size_t)PAGE_SIZE)
+		return EINVAL;
+	if (prot != VM_PROT_READ)
+		return EACCES;
+	rw_enter(&lock, RW_WRITER);
+	if (clock_object == NULL) {
+		struct uvm_object *obj = uao_create(PAGE_SIZE, 0);
+		vaddr_t address = 0;
+		error = uvm_map(kernel_map, &address, PAGE_SIZE, obj, 0, 0,
+		    UVM_MAPFLAG(UVM_PROT_RW, UVM_PROT_RW, UVM_INH_SHARE,
+		    UVM_ADV_RANDOM, 0));
+		if (error) {
+			uao_detach(obj);
+			goto out;
+		}
+		error = uvm_map_pageable(kernel_map, address, address + PAGE_SIZE,
+		    false, 0);
+		if (error) {
+			uvm_deallocate(kernel_map, address, PAGE_SIZE);
+			goto out;
+		}
+		clock_address = address;
+		clock_object = obj;
+	}
+	uao_reference(clock_object);
+	*uobjp = clock_object;
+	*maxprotp = VM_PROT_READ;
+	*advicep = UVM_ADV_RANDOM;
+	/* IRIX libil uses MAP_PRIVATE and closes the fd immediately. All
+	 * mappings observe the same counter and can never acquire write access. */
+	*flagsp = (*flagsp & ~MAP_PRIVATE) | MAP_SHARED;
+	clock_update(NULL);
+out:
+	rw_exit(&lock);
+	return error;
+}
 
 static unsigned
 blockpages(const struct dms_pool *p)
@@ -882,10 +948,11 @@ static int
 dms_stat(file_t *fp, struct stat *st)
 {
 	memset(st, 0, sizeof(*st));
-	st->st_mode = S_IFCHR | 0600;
+	const bool clock = fp->f_ops != &dms_ops;
+	st->st_mode = S_IFCHR | (clock ? 0444 : 0600);
 	st->st_uid = kauth_cred_geteuid(fp->f_cred);
 	st->st_gid = kauth_cred_getegid(fp->f_cred);
-	st->st_rdev = makedev(cmajor, 0);
+	st->st_rdev = makedev(cmajor, clock ? 2 : 0);
 	st->st_nlink = 1;
 	return 0;
 }
@@ -897,6 +964,13 @@ static const struct fileops dms_ops = {
 	.fo_kqfilter = fnullop_kqfilter, .fo_restart = fnullop_restart,
 };
 
+static const struct fileops clock_ops = {
+	.fo_name = "xiriclock", .fo_read = fbadop_read, .fo_write = fbadop_write,
+	.fo_ioctl = fbadop_ioctl, .fo_fcntl = fnullop_fcntl, .fo_poll = fnullop_poll,
+	.fo_stat = dms_stat, .fo_close = dms_close, .fo_mmap = clock_mmap,
+	.fo_kqfilter = fnullop_kqfilter, .fo_restart = fnullop_restart,
+};
+
 static int
 dms_open(dev_t dev, int flags, int fmt, struct lwp *l)
 {
@@ -904,12 +978,14 @@ dms_open(dev_t dev, int flags, int fmt, struct lwp *l)
 	file_t *fp;
 	int fd, error;
 
-	if (minor(dev) > 1)
+	const bool clock = minor(dev) == 2;
+
+	if (minor(dev) > 2)
 		return ENXIO;
 	if (minor(dev) == 1 && kauth_authorize_generic(l->l_cred,
 	    KAUTH_GENERIC_ISSUSER, NULL) != 0)
 		return EACCES;
-	if ((flags & (FREAD | FWRITE)) != (FREAD | FWRITE))
+	if ((flags & (FREAD | FWRITE)) != (clock ? FREAD : (FREAD | FWRITE)))
 		return EACCES;
 	if ((error = fd_allocfile(&fp, &fd)) != 0)
 		return error;
@@ -925,7 +1001,7 @@ dms_open(dev_t dev, int flags, int fmt, struct lwp *l)
 	}
 	files++;
 	rw_exit(&lock);
-	return fd_clone(fp, fd, flags, &dms_ops, f);
+	return fd_clone(fp, fd, flags, clock ? &clock_ops : &dms_ops, f);
 }
 
 static const struct cdevsw dms_cdevsw = {
@@ -946,8 +1022,13 @@ irix_dms_init(void)
 	next_id = next_fifo = 20;
 	stopping = true;
 	error = devsw_attach("xiridms", NULL, &b, &dms_cdevsw, &cmajor);
-	if (error)
+	if (error) {
 		rw_destroy(&lock);
+	} else {
+		mutex_init(&clock_lock, MUTEX_DEFAULT, IPL_SOFTCLOCK);
+		callout_init(&clock_tick, CALLOUT_MPSAFE);
+		callout_setfunc(&clock_tick, clock_update, NULL);
+	}
 	return error;
 }
 
@@ -957,7 +1038,8 @@ irix_dms_quiesce(void)
 	int error;
 
 	rw_enter(&lock, RW_WRITER);
-	error = files ? EBUSY : 0;
+	error = (files || (clock_object &&
+	    atomic_load_relaxed(&clock_object->uo_refs) > 1)) ? EBUSY : 0;
 	stopping = !error;
 	rw_exit(&lock);
 	return error;
@@ -975,5 +1057,12 @@ void
 irix_dms_fini(void)
 {
 	devsw_detach(NULL, &dms_cdevsw);
+	callout_halt(&clock_tick, NULL);
+	callout_destroy(&clock_tick);
+	mutex_destroy(&clock_lock);
+	if (clock_object) {
+		uvm_deallocate(kernel_map, clock_address, PAGE_SIZE);
+		clock_object = NULL;
+	}
 	rw_destroy(&lock);
 }

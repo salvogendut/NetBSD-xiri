@@ -671,6 +671,16 @@ irix_o32_syssgi(struct lwp *l, const void *args, register_t *rval)
 	switch (SCARG(uap, request)) {
 	case 5: /* SGI_INVENT */
 		return irix_inventory(uap, rval);
+	case 13: { /* SGI_QUERY_CYCLECNTR: period in picoseconds and mmap offset */
+		const uint32_t period = 1000000;
+		int error = copyout(&period, irix_pointer(SCARG(uap, arg1)),
+		    sizeof(period));
+		*rval = IRIX_CLOCK_OFFSET;
+		return error;
+	}
+	case 165: /* SGI_CYCLECNTR_SIZE, in bits */
+		*rval = 32;
+		return 0;
 	case 130: { /* SGI_GET_UST, used by dmGetUST */
 		struct bintime uptime, boot;
 		struct timespec ts;
@@ -802,7 +812,7 @@ irix_o32_open(struct lwp *l, const void *args, register_t *rval)
 	struct sys_open_args native = { 0 };
 	const uint32_t flags = SCARG(uap, flags);
 	const uint32_t supported = 3 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 |
-	    0x80 | 0x100 | 0x200 | 0x400 | 0x800;
+	    0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x8000;
 	int converted, error;
 
 	if ((flags & ~supported) != 0 || (flags & 3) == 3)
@@ -828,6 +838,8 @@ irix_o32_open(struct lwp *l, const void *args, register_t *rval)
 		converted |= O_EXCL;
 	if (flags & 0x800)
 		converted |= O_NOCTTY;
+	if (flags & 0x8000)
+		converted |= O_DIRECT;
 	SCARG(&native, flags) = converted;
 	SCARG(&native, path) = irix_pointer(SCARG(uap, path));
 	SCARG(&native, mode) = SCARG(uap, mode);
@@ -3153,6 +3165,8 @@ irix_fileflags(int value, bool socket)
 		converted |= 0x40;
 	if (value & O_ASYNC)
 		converted |= 0x1000;
+	if (value & O_DIRECT)
+		converted |= 0x8000;
 	return converted;
 }
 
@@ -3636,16 +3650,43 @@ irix_fcntl(struct lwp *l, const void *args, register_t *rval)
 		return irix_fcntl_flock(l, SCARG(uap, fd), SCARG(uap, cmd),
 		    arg, rval);
 	case 4: /* F_SETFL: append and canonicalized nonblocking subset. */
-		if (arg & ~(3U | 0x4U | 0x8U | 0x80U | 0x200U))
+		if (arg & ~(3U | 0x4U | 0x8U | 0x80U | 0x200U | 0x8000U))
 			return EINVAL;
 		converted = 0;
 		if (arg & 0x8)
 			converted |= O_APPEND;
 		if (arg & (0x4 | 0x80))
 			converted |= O_NONBLOCK;
+		if (arg & 0x8000) {
+			fp = fd_getfile(SCARG(uap, fd));
+			if (fp == NULL)
+				return EBADF;
+			bool regular = fp->f_type == DTYPE_VNODE &&
+			    fp->f_vnode->v_type == VREG;
+			fd_putfile(SCARG(uap, fd));
+			if (!regular)
+				return EINVAL;
+			converted |= O_DIRECT;
+		}
 		SCARG(&native, cmd) = F_SETFL;
 		SCARG(&native, arg) = (void *)(intptr_t)converted;
 		break;
+	case 30: { /* F_DIOINFO: constraints used by genfs_directio on FFS. */
+		const struct {
+			int32_t mem, miniosz, maxiosz;
+		} limits = { DEV_BSIZE, DEV_BSIZE, MAXPHYS };
+		fp = fd_getfile(SCARG(uap, fd));
+		if (fp == NULL)
+			return EBADF;
+		if (fp->f_type != DTYPE_VNODE || fp->f_vnode->v_type != VREG ||
+		    strcmp(fp->f_vnode->v_mount->mnt_op->vfs_name, "ffs") != 0)
+			error = EINVAL;
+		else
+			error = copyout(&limits, irix_pointer(arg), sizeof(limits));
+		fd_putfile(SCARG(uap, fd));
+		*rval = 0;
+		return error;
+	}
 	default:
 		/* Never forward a foreign selector into the native command space. */
 		if (fd_getfile(SCARG(uap, fd)) == NULL)

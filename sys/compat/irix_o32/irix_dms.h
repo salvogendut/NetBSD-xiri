@@ -23,6 +23,9 @@
 #define IRIX_DMS_DEL_POLL	0x64660303U
 #define IRIX_DMS_VERSION	0x64660305U
 
+/* Microsecond count at this byte offset in the read-only clock page. */
+#define IRIX_CLOCK_OFFSET 4
+
 int irix_dms_init(void);
 int irix_dms_quiesce(void);
 void irix_dms_resume(void);
