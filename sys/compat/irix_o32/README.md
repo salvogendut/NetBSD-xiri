@@ -1570,3 +1570,28 @@ IRIX trap 1150 dispatches to NetBSD's MIPS user cache-flush routine after
 checking the guest range. IRIX cacheability changes remain unsupported.
 The Xiri lab's `recorder-workers` probe checks parent notification,
 noninheritance, nested sharing, counted wakes and cache flushing.
+
+### Indy audio frame timing
+
+On an acquired HAL2 stereo port, SGI selectors 19 and 11 return a 24-byte
+position containing a 64-bit stereo frame number, the two 32-bit sample
+indices in the mapped ring and a 64-bit UST in nanoseconds. Selector 19
+latches the timestamp. Selector 11 leaves it latched while reading the
+position. The module counts native input or output block deltas in the
+port's sample format and relates them to monotonic time at track setup.
+The `frame-time-o32` and `frame-time-n32` Xiri probes exercise capture
+and playback independently.
+
+The AL poll threshold in ring word 3 encodes the complement of the
+application's requested sample count. Capture becomes readable when free
+slots are strictly below it. Playback becomes writable when queued slots
+are strictly below it. An unmet threshold arms the request in ring word 2.
+On original IRIX, a playback queue containing 75,000 words stayed blocked
+at threshold 75,000 and became writable at 75,002. The corresponding input
+control held 5,000 words in a 100,002-slot ring and became readable at
+95,002. Both controls reserve one stereo frame.
+
+A temporary close-on-fork descriptor opened during HDSP setup can leave
+NetBSD's descriptor-table hint set after the descriptor closes. An IRIX
+`sproc` sharing file descriptors checks the live entries when the hint
+is set. A live close-on-fork descriptor still returns `EINVAL`.

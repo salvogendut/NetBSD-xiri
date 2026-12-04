@@ -34,7 +34,8 @@ struct port {
 	size_t size;
 	file_t *audio;
 	lwp_t *worker;
-	uint32_t cursor, slots;
+	uint32_t cursor, slots, frames_per_block, rate;
+	uint64_t frames, start_ust, latched_ust;
 	bool stereo, record, stop;
 	int error;
 };
@@ -112,10 +113,16 @@ transfer(void *arg)
 					    (int32_t)samples[i + (stereo ? 1 : 0)] * 256;
 				}
 				atomic_store_release(&p->ring->tail, p->cursor);
-				selnotify(&p->sel, POLLIN | POLLRDNORM, 0);
 			} else {
 				atomic_store_release(&p->ring->head, p->cursor);
-				selnotify(&p->sel, POLLOUT | POLLWRNORM, 0);
+			}
+			uint32_t pending;
+			if (available(p, &pending) != 0) {
+				selnotify(&p->sel, POLLERR, 0);
+			} else if (pending < atomic_load_relaxed(&p->ring->fillpoint)) {
+				atomic_store_relaxed(&p->ring->request, 0);
+				selnotify(&p->sel, p->record ? (POLLIN | POLLRDNORM) :
+				    (POLLOUT | POLLWRNORM), 0);
 			}
 		}
 		mutex_exit(&p->lock);
@@ -194,9 +201,14 @@ port_poll(file_t *fp, int events)
 		uint32_t count;
 		if (available(p, &count))
 			ready = POLLERR;
-		else if (p->slots - 2 - count >= MAX(2, atomic_load_relaxed(&p->ring->fillpoint)))
+		/* AL stores the complement of the requested word count.
+		 * Compare the remaining driver work (free input slots or
+		 * queued output slots) with its exclusive threshold. */
+		else if (count < atomic_load_relaxed(&p->ring->fillpoint))
 			ready = events & (p->record ? (POLLIN | POLLRDNORM) :
 			    (POLLOUT | POLLWRNORM));
+		else
+			atomic_store_relaxed(&p->ring->request, 1);
 	}
 	if (!ready)
 		selrecord(curlwp, &p->sel);
@@ -275,6 +287,18 @@ start_track(struct port *p, unsigned rate)
 		track->encoding = AUDIO_ENCODING_SLINEAR_BE;
 		error = fp->f_ops->fo_ioctl(fp, AUDIO_SETINFO, &info);
 	}
+	if (!error)
+		error = fp->f_ops->fo_ioctl(fp, AUDIO_GETBUFINFO, &info);
+	if (!error) {
+		struct timespec now;
+		p->rate = p->record ? info.record.sample_rate : info.play.sample_rate;
+		p->frames_per_block = info.blocksize / (2 * sizeof(int16_t));
+		if (p->rate == 0 || p->frames_per_block == 0)
+			error = EIO;
+		nanouptime(&now);
+		p->start_ust = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+		p->latched_ust = p->start_ust;
+	}
 	if (!error) {
 		p->audio = fp;
 		error = kthread_create(PRI_NONE, KTHREAD_MPSAFE | KTHREAD_MUSTJOIN,
@@ -285,6 +309,38 @@ start_track(struct port *p, unsigned rate)
 		closef(fp);
 	}
 	return error;
+}
+
+/* SGI reports a stereo frame count, the two word indices in the AL ring,
+ * and a UST in nanoseconds. Selector 19 latches a new frame/time pair.
+ * Selector 11 reads the live position and leaves the latched time alone. */
+static int
+port_position(struct port *p, bool latch, void *arg)
+{
+	struct {
+		uint64_t frames;
+		uint32_t head, tail;
+		uint64_t ust;
+	} pos;
+	struct audio_offset offset;
+
+	if (p->audio == NULL)
+		return EINVAL;
+	int error = p->audio->f_ops->fo_ioctl(p->audio,
+	    p->record ? AUDIO_GETIOFFS : AUDIO_GETOOFFS, &offset);
+	if (error)
+		return error;
+	/* This private native track has a single reader of the offset ioctl.
+	 * Accumulating its block deltas avoids the 32-bit sample-byte wrap. */
+	p->frames += (uint64_t)offset.deltablks * p->frames_per_block;
+	if (latch)
+		p->latched_ust = p->start_ust + p->frames / p->rate * 1000000000 +
+		    p->frames % p->rate * 1000000000 / p->rate;
+	pos.frames = p->frames;
+	pos.head = p->record ? atomic_load_acquire(&p->ring->head) : p->cursor;
+	pos.tail = p->record ? p->cursor : atomic_load_acquire(&p->ring->tail);
+	pos.ust = p->latched_ust;
+	return copyout(&pos, arg, sizeof(pos));
 }
 
 int
@@ -304,6 +360,10 @@ irix_hdsp_pcm_ioctl(int fd, uint32_t cmd, void *arg, register_t *rval)
 	mutex_enter(&p->lock);
 	*rval = 0;
 	switch (cmd) {
+	case 11: /* alGetFrameNumber */
+	case 19: /* alGetFrameTime */
+		error = port_position(p, cmd == 19, arg);
+		break;
 	case 29: /* SET_RB_FORMAT */
 		if ((uintptr_t)arg != 0)
 			error = ENXIO;

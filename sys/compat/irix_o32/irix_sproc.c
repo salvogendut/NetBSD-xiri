@@ -576,6 +576,28 @@ irix_share_unmap(struct lwp *l, vaddr_t start, vaddr_t end)
 	return error;
 }
 
+/* fd_foclose stays set after a temporary O_CLOFORK descriptor closes
+ * (for example during HDSP port acquisition). Only a live descriptor
+ * conflicts with sharing the table. Leave the native table hint alone. */
+static bool
+irix_has_clofork(filedesc_t *fdp)
+{
+	bool found = false;
+
+	mutex_enter(&fdp->fd_lock);
+	if (fdp->fd_foclose) {
+		for (int fd = 0; fd <= fdp->fd_lastfile; fd++) {
+			fdfile_t *ff = fdp->fd_dt->dt_ff[fd];
+			if (ff != NULL && ff->ff_file != NULL && ff->ff_foclose) {
+				found = true;
+				break;
+			}
+		}
+	}
+	mutex_exit(&fdp->fd_lock);
+	return found;
+}
+
 static int
 irix_spawn(struct lwp *l, uint32_t entry, uint32_t flags, uint32_t argument,
     uint32_t sp, uint32_t len, void (*childfn)(void *), register_t *rval)
@@ -609,7 +631,7 @@ irix_spawn(struct lwp *l, uint32_t entry, uint32_t flags, uint32_t argument,
 		return EINVAL;
 	if (sp != 0 && (sp < 8192 || len < 8192 || len > IRIX_STACK_MAX))
 		return EINVAL;
-	if ((flags & PR_SFDS) && l->l_fd->fd_foclose)
+	if ((flags & PR_SFDS) && irix_has_clofork(l->l_fd))
 		return EINVAL;
 	vm_map_lock_read(map);
 	valid = uvm_map_checkprot(map, entry, entry + 4, VM_PROT_EXECUTE) &&
