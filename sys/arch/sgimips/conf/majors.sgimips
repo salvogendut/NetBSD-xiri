@@ -71,6 +71,7 @@ device-major	sequencer	char 75			sequencer
 device-major	ksyms		char 77			ksyms
 device-major	lpt		char 78			lpt
 device-major    sysmon          char 79                 sysmon
+device-major	vinoctl		char 80			vino
 #device-major	obsolete	char 98			obsolete (nsmb)
 
 # Majors up to 143 are reserved for machine-dependent drivers.

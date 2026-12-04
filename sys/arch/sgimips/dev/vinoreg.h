@@ -19,8 +19,25 @@
 #define	VINO_REV_ID		0x0000	/* chip_id[7:4], rev[3:0]; VINO=0xb0 */
 #define	VINO_CONTROL		0x0008	/* global control, see VINO_CTRL_* */
 #define	VINO_INTR_STATUS	0x0010	/* write 0 in a bit to clear it */
-#define	VINO_I2C_CONTROL	0x0018	/* CDMC/DMSD I2C control (unused here) */
-#define	VINO_I2C_DATA		0x0020
+#define	VINO_I2C_CONTROL	0x001c	/* low word of the CDMC/DMSD control slot */
+#define	VINO_I2C_DATA		0x0024	/* low word of the I2C data slot */
+#define	VINO_I2C_NOT_IDLE	(1U << 0)
+#define	VINO_I2C_READ		(1U << 1)
+#define	VINO_I2C_HOLD		(1U << 2)
+#define	VINO_I2C_BUSY		(1U << 4)
+#define	VINO_I2C_NACK		(1U << 5)
+#define	VINO_I2C_ERROR		(1U << 7)
+
+/* Digital IndyCam controller, eight-bit I2C addresses. */
+#define	INDYCAM_WRITE		0x56
+#define	INDYCAM_READ		0x57
+#define	INDYCAM_CONTROL		0x00
+#define	INDYCAM_CONTROL_AGC	0x01
+#define	INDYCAM_CONTROL_AWB	0x02
+#define	INDYCAM_GAIN		0x02
+#define	INDYCAM_VERSION		0x0e
+#define	INDYCAM_VERSION_10	0x10
+#define	INDYCAM_VERSION_12	0x12
 
 /* Per-channel register blocks.  Channel A is the only one we drive. */
 #define	VINO_CHA_BASE		0x0028

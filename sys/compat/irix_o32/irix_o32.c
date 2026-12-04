@@ -78,6 +78,7 @@
 #include <sys/poll.h>
 #include <sys/cpu.h>
 #include <sys/domain.h>
+#include <sys/device.h>
 #include <sys/dirent.h>
 #include <sys/endian.h>
 #include <sys/malloc.h>
@@ -136,6 +137,7 @@
 #ifdef _LP64
 #include <compat/netbsd32/netbsd32.h>
 #include <compat/netbsd32/netbsd32_exec.h>
+#include <compat/netbsd32/netbsd32_syscallargs.h>
 #define IRIX_MAXUSER_ADDRESS VM_MAXUSER_ADDRESS32
 #else
 #define IRIX_MAXUSER_ADDRESS VM_MAXUSER_ADDRESS
@@ -162,6 +164,8 @@ irix_pointer(uint32_t value)
 #include <compat/irix_o32/irix_tty.h>
 #include <compat/irix_o32/irix_hdsp.h>
 #include <compat/irix_o32/irix_cdrom.h>
+#include <compat/irix_o32/irix_vino.h>
+#include <compat/irix_o32/irix_dms.h>
 #include <compat/irix_o32/irix_usema.h>
 
 static void irix_prda_sigmask(struct lwp *);
@@ -614,12 +618,15 @@ irix_inventory(const struct irix_o32_syssgi_args *uap, register_t *rval)
 	struct {
 		uint32_t next;
 		int32_t class, type, controller, unit, state;
-	} records[2] = {
+	} records[3] = {
 		{ .class = 3, .type = 9,	/* INV_MEMORY, INV_MAIN_MB */
 		  .state = howmany((uint64_t)physmem, (1024 * 1024) / PAGE_SIZE) },
 		{ .class = 9, .type = 5 }	/* INV_SCSI, INV_CDROM */
 	};
 	size_t count;
+	device_t vino;
+	uint32_t rev;
+	bool camera;
 
 	CTASSERT(sizeof(records[0]) == 24);
 	switch (SCARG(uap, arg1)) {
@@ -631,6 +638,22 @@ irix_inventory(const struct irix_o32_syssgi_args *uap, register_t *rval)
 		if (irix_cdrom_inventory(&records[1].controller, &records[1].unit,
 		    &records[1].state))
 			count++;
+		/* INV_VIDEO, INV_VIDEO_VINO. The revision is in bits 0..3;
+		 * bit 4 identifies the digital IndyCam accessory. */
+		vino = device_find_by_driver_unit_acquire("vino", 0);
+		if (vino != NULL) {
+			prop_dictionary_t props = device_properties(vino);
+			if (prop_dictionary_get_uint32(props, "vino-revision", &rev) &&
+			    prop_dictionary_get_bool(props, "indycam-present", &camera)) {
+				records[count].class = 12;
+				records[count].type = 3;
+				records[count].controller = 0;
+				records[count].unit = 0;
+				records[count].state = (rev & 0x0f) | (camera ? 0x10 : 0);
+				count++;
+			}
+			device_release(vino);
+		}
 		count = uimin(count, SCARG(uap, arg3) / sizeof(records[0]));
 		*rval = count * sizeof(records[0]);
 		return *rval ? copyout(records, irix_pointer(SCARG(uap, arg2)),
@@ -648,6 +671,42 @@ irix_o32_syssgi(struct lwp *l, const void *args, register_t *rval)
 	switch (SCARG(uap, request)) {
 	case 5: /* SGI_INVENT */
 		return irix_inventory(uap, rval);
+	case 13: { /* SGI_QUERY_CYCLECNTR: period in picoseconds and mmap offset */
+		const uint32_t period = 1000000;
+		int error = copyout(&period, irix_pointer(SCARG(uap, arg1)),
+		    sizeof(period));
+		*rval = IRIX_CLOCK_OFFSET;
+		return error;
+	}
+	case 165: /* SGI_CYCLECNTR_SIZE, in bits */
+		*rval = 32;
+		return 0;
+	case 130: { /* SGI_GET_UST, used by dmGetUST */
+		struct bintime uptime, boot;
+		struct timespec ts;
+		struct timeval now;
+		struct { int32_t sec, usec; } wall;
+		uint64_t ust;
+		int error;
+
+		binuptime(&uptime);
+		bintime2timespec(&uptime, &ts);
+		ust = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+		if (SCARG(uap, arg2) != 0) {
+			getbinboottime(&boot);
+			bintime_add(&boot, &uptime);
+			bintime2timeval(&boot, &now);
+			if (now.tv_sec < INT32_MIN || now.tv_sec > INT32_MAX)
+				return EOVERFLOW;
+			wall.sec = now.tv_sec;
+			wall.usec = now.tv_usec;
+		}
+		error = copyout(&ust, irix_pointer(SCARG(uap, arg1)), sizeof(ust));
+		if (!error && SCARG(uap, arg2) != 0)
+			error = copyout(&wall, irix_pointer(SCARG(uap, arg2)), sizeof(wall));
+		*rval = 0;
+		return error;
+	}
 	case 109: { /* SGI_FDHI: one beyond the highest currently open fd. */
 		filedesc_t *fdp = l->l_proc->p_fd;
 
@@ -753,7 +812,7 @@ irix_o32_open(struct lwp *l, const void *args, register_t *rval)
 	struct sys_open_args native = { 0 };
 	const uint32_t flags = SCARG(uap, flags);
 	const uint32_t supported = 3 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 |
-	    0x80 | 0x100 | 0x200 | 0x400 | 0x800;
+	    0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x8000;
 	int converted, error;
 
 	if ((flags & ~supported) != 0 || (flags & 3) == 3)
@@ -779,6 +838,8 @@ irix_o32_open(struct lwp *l, const void *args, register_t *rval)
 		converted |= O_EXCL;
 	if (flags & 0x800)
 		converted |= O_NOCTTY;
+	if (flags & 0x8000)
+		converted |= O_DIRECT;
 	SCARG(&native, flags) = converted;
 	SCARG(&native, path) = irix_pointer(SCARG(uap, path));
 	SCARG(&native, mode) = SCARG(uap, mode);
@@ -3104,6 +3165,8 @@ irix_fileflags(int value, bool socket)
 		converted |= 0x40;
 	if (value & O_ASYNC)
 		converted |= 0x1000;
+	if (value & O_DIRECT)
+		converted |= 0x8000;
 	return converted;
 }
 
@@ -3233,6 +3296,38 @@ irix_ioctl(struct lwp *l, const void *args, register_t *rval)
 
 	CTASSERT(sizeof(available) == sizeof(foreign_count));
 	switch (SCARG(uap, command)) {
+	case XIRI_DMS_FOR_PEER:
+	case IRIX_DMS_FIFO_CREATE:
+	case IRIX_DMS_FIFO_ATTACH:
+	case IRIX_DMS_FIFO_ENQ:
+	case IRIX_DMS_FIFO_DEQ:
+	case IRIX_DMS_FIFO_GETUSER:
+	case IRIX_DMS_FIFO_NFILLED:
+	case IRIX_DMS_FIFO_SETUSER:
+	case IRIX_DMS_ADD_POLL:
+	case IRIX_DMS_DEL_POLL:
+	case IRIX_DMS_CHECK_ABI:
+	case IRIX_DMS_VERSION:
+	case IRIX_DMS_POOL_CREATE:
+	case IRIX_DMS_POOL_MAP:
+	case IRIX_DMS_POOL_ATTACH:
+	case IRIX_DMS_BLOCK_ALLOC:
+	case IRIX_DMS_BLOCK_ATTACH:
+	case IRIX_DMS_BLOCK_MAP:
+	case IRIX_DMS_BLOCK_RELEASE:
+		return irix_dms_ioctl(SCARG(uap, fd), SCARG(uap, command),
+		    SCARG(uap, data), rval);
+	case IRIX_VINO_SETUP:
+	case IRIX_VINO_DESTROY:
+	case IRIX_VID_GETBOARDINFO:
+	case IRIX_VINO_GETCONTROL:
+	case IRIX_VINO_SETCONTROL:
+	case XIRI_VINO_WATCH_CAPTURE:
+	case IRIX_VINO_SETEVENTMASK:
+	case IRIX_VINO_GETEVENTS:
+	case IRIX_VINO_GETSTATUS:
+		return irix_vino_ioctl(SCARG(uap, fd), SCARG(uap, command),
+		    irix_pointer(SCARG(uap, data)), rval);
 	case IRIX_UIOCABLOCKQ:
 	case IRIX_UIOCAUNBLOCKQ:
 	case IRIX_UIOCIDADDR:
@@ -3262,7 +3357,8 @@ irix_ioctl(struct lwp *l, const void *args, register_t *rval)
 		return irix_pty_winsize(l, uap, rval);
 	/* Keep all translations explicit. Never
 	 * interpret foreign direction/length bits as a native ioctl command. */
-	if (SCARG(uap, command) != 0x4004730aU) /* IRIX_SIOCNREAD */
+	if (SCARG(uap, command) != 0x4004730aU && /* IRIX_SIOCNREAD */
+	    SCARG(uap, command) != 0x4004667fU)   /* IRIX_FIONREAD */
 		return irix_tty_ioctl(l, SCARG(uap, fd), SCARG(uap, command),
 		    SCARG(uap, data), rval);
 	fp = fd_getfile(SCARG(uap, fd));
@@ -3554,16 +3650,43 @@ irix_fcntl(struct lwp *l, const void *args, register_t *rval)
 		return irix_fcntl_flock(l, SCARG(uap, fd), SCARG(uap, cmd),
 		    arg, rval);
 	case 4: /* F_SETFL: append and canonicalized nonblocking subset. */
-		if (arg & ~(3U | 0x4U | 0x8U | 0x80U | 0x200U))
+		if (arg & ~(3U | 0x4U | 0x8U | 0x80U | 0x200U | 0x8000U))
 			return EINVAL;
 		converted = 0;
 		if (arg & 0x8)
 			converted |= O_APPEND;
 		if (arg & (0x4 | 0x80))
 			converted |= O_NONBLOCK;
+		if (arg & 0x8000) {
+			fp = fd_getfile(SCARG(uap, fd));
+			if (fp == NULL)
+				return EBADF;
+			bool regular = fp->f_type == DTYPE_VNODE &&
+			    fp->f_vnode->v_type == VREG;
+			fd_putfile(SCARG(uap, fd));
+			if (!regular)
+				return EINVAL;
+			converted |= O_DIRECT;
+		}
 		SCARG(&native, cmd) = F_SETFL;
 		SCARG(&native, arg) = (void *)(intptr_t)converted;
 		break;
+	case 30: { /* F_DIOINFO: constraints used by genfs_directio on FFS. */
+		const struct {
+			int32_t mem, miniosz, maxiosz;
+		} limits = { DEV_BSIZE, DEV_BSIZE, MAXPHYS };
+		fp = fd_getfile(SCARG(uap, fd));
+		if (fp == NULL)
+			return EBADF;
+		if (fp->f_type != DTYPE_VNODE || fp->f_vnode->v_type != VREG ||
+		    strcmp(fp->f_vnode->v_mount->mnt_op->vfs_name, "ffs") != 0)
+			error = EINVAL;
+		else
+			error = copyout(&limits, irix_pointer(arg), sizeof(limits));
+		fd_putfile(SCARG(uap, fd));
+		*rval = 0;
+		return error;
+	}
 	default:
 		/* Never forward a foreign selector into the native command space. */
 		if (fd_getfile(SCARG(uap, fd)) == NULL)
@@ -4443,6 +4566,18 @@ static struct sysent irix_o32_sysent[] = {
 	    .sy_flags = SYCALL_ARG_PTR, .sy_call = irix_sigreturn },
 	[162] = { .sy_narg = 4, .sy_argsize = sizeof(struct irix_sigaction_args),
 	    .sy_flags = SYCALL_ARG_PTR, .sy_call = irix_sigaction },
+	/* IRIX o32 and n32 iovec both use a 32-bit pointer and length. */
+#ifdef _LP64
+	[181] = { .sy_narg = 3, .sy_argsize = sizeof(struct netbsd32_readv_args),
+	    .sy_flags = SYCALL_ARG_PTR, .sy_call = (sy_call_t *)netbsd32_readv },
+	[182] = { .sy_narg = 3, .sy_argsize = sizeof(struct netbsd32_writev_args),
+	    .sy_flags = SYCALL_ARG_PTR, .sy_call = (sy_call_t *)netbsd32_writev },
+#else
+	[181] = { .sy_narg = 3, .sy_argsize = sizeof(struct sys_readv_args),
+	    .sy_flags = SYCALL_ARG_PTR, .sy_call = (sy_call_t *)sys_readv },
+	[182] = { .sy_narg = 3, .sy_argsize = sizeof(struct sys_writev_args),
+	    .sy_flags = SYCALL_ARG_PTR, .sy_call = (sy_call_t *)sys_writev },
+#endif
 	[0] = { .sy_call = irix_o32_nosys },
 	[1] = {
 		.sy_narg = 1,
@@ -4873,7 +5008,7 @@ static const char * const irix_o32_syscallnames[__arraycount(irix_o32_sysent)] =
 	[10] = "unlink", [79] = "rmdir", [115] = "symlink", [30] = "utime", [235] = "utimets",
 	[174] = "statvfs", [175] = "fstatvfs",
 	[201] = "statvfs64", [202] = "fstatvfs64",
-	[0] = "unsupported", [1] = "exit", [3] = "read", [4] = "write",
+	[0] = "unsupported", [1] = "exit", [3] = "read", [4] = "write", [181] = "readv", [182] = "writev",
 	[37] = "kill", [88] = "sigreturn", [162] = "sigaction",
 	[5] = "open", [6] = "close", [12] = "chdir", [17] = "break", [24] = "getuid",
 	[39] = "pgrpsys", [40] = "syssgi",
@@ -4934,6 +5069,8 @@ irix_o32_syscall(struct lwp *l, uint32_t status, uint32_t cause, vaddr_t pc)
 	case 1002: code = 2; break;
 	case 1003: code = 3; break;
 	case 1004: code = 4; break;
+	case 1181: code = 181; break;
+	case 1182: code = 182; break;
 	case 1005: code = 5; break;
 	case 1006: code = 6; break;
 	case 1008: code = 8; break;
@@ -5576,11 +5713,19 @@ compat_irix_o32_modcmd(modcmd_t cmd, void *arg)
 			irix_hdsp_events_fini();
 			return error;
 		}
-		error = exec_add(irix_o32_execsw, __arraycount(irix_o32_execsw));
+		error = irix_dms_init();
 		if (error) {
 			irix_usema_fini();
 			irix_hdsp_events_fini();
+			return error;
+		}
+		error = exec_add(irix_o32_execsw, __arraycount(irix_o32_execsw));
+		if (error) {
+			irix_dms_fini();
+			irix_usema_fini();
+			irix_hdsp_events_fini();
 		} else {
+			irix_dms_resume();
 			irix_usema_resume();
 			irix_hdsp_events_resume();
 		}
@@ -5594,11 +5739,19 @@ compat_irix_o32_modcmd(modcmd_t cmd, void *arg)
 			irix_usema_resume();
 			return error;
 		}
-		error = exec_remove(irix_o32_execsw, __arraycount(irix_o32_execsw));
+		error = irix_dms_quiesce();
 		if (error) {
 			irix_hdsp_events_resume();
 			irix_usema_resume();
+			return error;
+		}
+		error = exec_remove(irix_o32_execsw, __arraycount(irix_o32_execsw));
+		if (error) {
+			irix_dms_resume();
+			irix_hdsp_events_resume();
+			irix_usema_resume();
 		} else {
+			irix_dms_fini();
 			irix_usema_fini();
 			irix_hdsp_events_fini();
 		}

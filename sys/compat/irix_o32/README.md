@@ -441,13 +441,11 @@ output is accepted; page-crossing faults retain the copied accessible prefix.
 Regular files/directories reject this socket selector with ENOTTY; FIFO and
 /dev/null reject it with EINVAL. No socket ioctl is forwarded to a device.
 
-Except for the PTY request below, other selectors retain ENOSYS, including
-TCGETA, altered size/group encodings,
-and 0x4004667f (which original IRIX also accepts for bytes-readable). This is an
-explicit bounded-policy difference, including invalid-fd unknown commands.
-Datagrams, listening sockets, urgent data, resets, concurrent changes,
-large queue counts, inherited unsupported descriptor types and general ioctl
-translation are outside this qualification. The companion irix-siocnread lab
+IRIX FIONREAD (0x4004667f) uses the same explicit socket translation.
+The SGI video client uses it to read frame notifications from its local
+stream. The original TCP probe also accepts this selector. Datagrams,
+listening sockets, urgent data, resets, concurrent changes and large
+queue counts remain outside this qualification. The companion irix-siocnread lab
 holds the original synthetic fixtures and reviewed observations.
 
 ### Experimental PTY allocation

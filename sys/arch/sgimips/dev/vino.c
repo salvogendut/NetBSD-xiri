@@ -20,20 +20,26 @@ __KERNEL_RCSID(0, "$NetBSD$");
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/conf.h>
 #include <sys/device.h>
+#include <sys/fcntl.h>
 #include <sys/kmem.h>
 #include <sys/bus.h>
 #include <sys/intr.h>
 #include <sys/kthread.h>
 #include <sys/mutex.h>
+#include <sys/poll.h>
+#include <sys/select.h>
 #include <sys/condvar.h>
 
 #include <machine/autoconf.h>
 #include <machine/machtype.h>
 
+#include <sys/videoio.h>
 #include <dev/video_if.h>
 
 #include <sgimips/dev/vinoreg.h>
+#include <sgimips/dev/vinoio.h>
 
 /* Capture geometry.  UYVY (YUV 4:2:2), two bytes per pixel. */
 #define	VINO_WIDTH	640
@@ -53,6 +59,15 @@ struct vino_softc {
 	void			*sc_ih;
 
 	device_t		sc_videodev;
+	bool			sc_indycam;
+	bool			sc_control_open;
+	uint32_t		sc_event_mask;
+	uint64_t		sc_watched_route;
+	bool			sc_capture_ready;
+	struct selinfo		sc_capture_sel;
+	struct vino_route	sc_routes[2];	/* zero cookie marks a free drain */
+	uint64_t		sc_route_cookie;
+	kmutex_t		sc_i2c_lock;	/* serialize camera controls */
 
 	/* Frame buffer: VINO DMAs captured pixels here (coherent mapping). */
 	bus_dmamap_t		sc_fb_map;
@@ -97,6 +112,9 @@ static int	vino_enum_format(void *, uint32_t, struct video_format *);
 static int	vino_get_format(void *, struct video_format *);
 static int	vino_set_format(void *, struct video_format *);
 static int	vino_try_format(void *, struct video_format *);
+static int	vino_control_desc(void *, struct video_control_desc_group *);
+static int	vino_get_control(void *, struct video_control_group *);
+static int	vino_set_control(void *, const struct video_control_group *);
 static int	vino_enum_input(void *, uint32_t, struct video_input *);
 static int	vino_get_input(void *, struct video_input *);
 static int	vino_set_input(void *, struct video_input *);
@@ -117,6 +135,9 @@ static const struct video_hw_if vino_hw_if = {
 	.get_format = vino_get_format,
 	.set_format = vino_set_format,
 	.try_format = vino_try_format,
+	.get_control_desc_group = vino_control_desc,
+	.get_control_group = vino_get_control,
+	.set_control_group = vino_set_control,
 	.enum_input = vino_enum_input,
 	.get_input = vino_get_input,
 	.set_input = vino_set_input,
@@ -154,12 +175,74 @@ vino_match(device_t parent, cfdata_t cf, void *aux)
 	return 1;
 }
 
+/* Poll a single I2C byte/STOP, including the slave's acknowledgement. */
+static bool
+vino_i2c_wait(struct vino_softc *sc, uint32_t mask)
+{
+	for (unsigned i = 0; i < 1000; i++) {
+		uint32_t status = VINO_READ(sc, VINO_I2C_CONTROL);
+		if (status & VINO_I2C_ERROR)
+			return false;
+		if ((status & mask) == 0)
+			return true;
+		delay(1);
+	}
+	return false;
+}
+
+static bool
+vino_i2c_write(struct vino_softc *sc, uint8_t byte)
+{
+	VINO_WRITE(sc, VINO_I2C_DATA, byte);
+	return vino_i2c_wait(sc, VINO_I2C_BUSY | VINO_I2C_NACK);
+}
+
+/* Select an IndyCam register. Stop before changing bus direction. */
+static bool
+vino_cdmc_address(struct vino_softc *sc, uint8_t address)
+{
+	VINO_WRITE(sc, VINO_I2C_CONTROL, 0);
+	if (!vino_i2c_wait(sc, VINO_I2C_NOT_IDLE))
+		return false;
+	VINO_WRITE(sc, VINO_I2C_CONTROL, VINO_I2C_NOT_IDLE | VINO_I2C_HOLD);
+	return vino_i2c_write(sc, address);
+}
+
+static int
+vino_cdmc_read(struct vino_softc *sc, uint8_t reg, uint8_t *value)
+{
+	int error = EIO;
+
+	if (vino_cdmc_address(sc, INDYCAM_WRITE) && vino_i2c_write(sc, reg) &&
+	    vino_cdmc_address(sc, INDYCAM_READ)) {
+		VINO_WRITE(sc, VINO_I2C_CONTROL,
+		    VINO_I2C_NOT_IDLE | VINO_I2C_HOLD | VINO_I2C_READ);
+		if (vino_i2c_wait(sc, VINO_I2C_BUSY)) {
+			*value = VINO_READ(sc, VINO_I2C_DATA);
+			error = 0;
+		}
+	}
+	VINO_WRITE(sc, VINO_I2C_CONTROL, 0);
+	return error;
+}
+
+static int
+vino_cdmc_write(struct vino_softc *sc, uint8_t reg, uint8_t value)
+{
+	bool ack = vino_cdmc_address(sc, INDYCAM_WRITE) &&
+	    vino_i2c_write(sc, reg) && vino_i2c_write(sc, value);
+
+	VINO_WRITE(sc, VINO_I2C_CONTROL, 0);
+	return ack ? 0 : EIO;
+}
+
 static void
 vino_attach(device_t parent, device_t self, void *aux)
 {
 	struct vino_softc *sc = device_private(self);
 	struct mainbus_attach_args *ma = aux;
 	uint32_t rev;
+	uint8_t camver;
 
 	sc->sc_dev = self;
 	sc->sc_st = normal_memt;
@@ -175,12 +258,15 @@ vino_attach(device_t parent, device_t self, void *aux)
 	aprint_normal(": SGI VINO rev %u\n", rev & 0x0f);
 
 	vino_reset(sc);
+	sc->sc_indycam = vino_cdmc_read(sc, INDYCAM_VERSION, &camver) == 0 &&
+	    (camver == INDYCAM_VERSION_10 || camver == INDYCAM_VERSION_12);
 
 	if (vino_alloc_dma(sc) != 0) {
 		aprint_error_dev(self, "unable to allocate DMA memory\n");
 		return;
 	}
 
+	selinit(&sc->sc_capture_sel);
 	mutex_init(&sc->sc_lock, MUTEX_DEFAULT, IPL_VM);
 	cv_init(&sc->sc_cv, "vinofrm");
 	if (kthread_create(PRI_NONE, 0, NULL, vino_thread, sc,
@@ -196,12 +282,19 @@ vino_attach(device_t parent, device_t self, void *aux)
 		return;
 	}
 
-	aprint_normal_dev(self, "%dx%d capture, IndyCam digital input\n",
-	    VINO_WIDTH, VINO_HEIGHT);
+	aprint_normal_dev(self, "%dx%d capture, IndyCam %s\n",
+	    VINO_WIDTH, VINO_HEIGHT, sc->sc_indycam ? "attached" : "absent");
 
+	mutex_init(&sc->sc_i2c_lock, MUTEX_DEFAULT, IPL_NONE);
 	sc->sc_videodev = video_attach_mi(&vino_hw_if, self, sc);
-	if (sc->sc_videodev == NULL)
+	if (sc->sc_videodev == NULL) {
 		aprint_error_dev(self, "unable to attach video layer\n");
+		return;
+	}
+	prop_dictionary_set_uint32(device_properties(self), "vino-revision",
+	    rev & 0x0f);
+	prop_dictionary_set_bool(device_properties(self), "indycam-present",
+	    sc->sc_indycam);
 }
 
 static void
@@ -407,6 +500,12 @@ vino_thread(void *arg)
 		payload.end_of_frame = true;
 		sc->sc_frameno ^= 1;
 		video_submit_payload(sc->sc_videodev, &payload);
+		mutex_enter(&sc->sc_lock);
+		if (sc->sc_watched_route && (sc->sc_event_mask & VINO_EVENT_FRAME)) {
+			sc->sc_capture_ready = true;
+			selnotify(&sc->sc_capture_sel, POLLIN | POLLRDNORM, NOTE_SUBMIT);
+		}
+		mutex_exit(&sc->sc_lock);
 
 		/* The interrupt stopped DMA after the frame; capture the next
 		 * one now that this buffer has been copied out. */
@@ -491,9 +590,324 @@ vino_try_format(void *addr, struct video_format *fmt)
 	return 0;
 }
 
+static const struct vino_control {
+	uint16_t id;
+	uint8_t reg, mask, def;
+	const char *name;
+} vino_controls[] = {
+	{ VIDEO_CONTROL_GAIN_AUTO, INDYCAM_CONTROL, INDYCAM_CONTROL_AGC, 1,
+	    "Automatic gain" },
+	{ VIDEO_CONTROL_WHITE_BALANCE_AUTO, INDYCAM_CONTROL, INDYCAM_CONTROL_AWB,
+	    0, "Automatic white balance" },
+	{ VIDEO_CONTROL_GAIN, INDYCAM_GAIN, 0xff, 128, "Gain" }
+};
+
+static const struct vino_control *
+vino_control_lookup(struct vino_softc *sc, uint16_t id)
+{
+	if (!sc->sc_indycam)
+		return NULL;
+	for (size_t i = 0; i < __arraycount(vino_controls); i++)
+		if (vino_controls[i].id == id)
+			return &vino_controls[i];
+	return NULL;
+}
+
+static int
+vino_control_desc(void *addr, struct video_control_desc_group *group)
+{
+	const struct vino_control *ctl = vino_control_lookup(addr, group->group_id);
+	struct video_control_desc *desc = group->desc;
+
+	if (ctl == NULL || group->length != 1)
+		return EINVAL;
+	*desc = (struct video_control_desc) {
+		.group_id = ctl->id,
+		.control_id = ctl->id,
+		.type = ctl->mask == 0xff ? VIDEO_CONTROL_TYPE_INT :
+		    VIDEO_CONTROL_TYPE_BOOL,
+		.flags = VIDEO_CONTROL_FLAG_READ | VIDEO_CONTROL_FLAG_WRITE,
+		.max = ctl->mask == 0xff ? 255 : 1,
+		.step = 1,
+		.def = ctl->def
+	};
+	strlcpy((char *)desc->name, ctl->name, sizeof(desc->name));
+	return 0;
+}
+
+static int
+vino_get_control(void *addr, struct video_control_group *group)
+{
+	struct vino_softc *sc = addr;
+	const struct vino_control *ctl = vino_control_lookup(sc, group->group_id);
+	uint8_t value;
+	int error;
+
+	if (ctl == NULL || group->length != 1)
+		return EINVAL;
+	mutex_enter(&sc->sc_i2c_lock);
+	error = vino_cdmc_read(sc, ctl->reg, &value);
+	mutex_exit(&sc->sc_i2c_lock);
+	if (error == 0)
+		group->control->value = ctl->mask == 0xff ? value :
+		    (value & ctl->mask) != 0;
+	return error;
+}
+
+static int
+vino_set_control(void *addr, const struct video_control_group *group)
+{
+	struct vino_softc *sc = addr;
+	const struct vino_control *ctl = vino_control_lookup(sc, group->group_id);
+	uint8_t value;
+	int error = 0;
+
+	if (ctl == NULL || group->length != 1)
+		return EINVAL;
+	if (group->control->value < 0 ||
+	    group->control->value > (ctl->mask == 0xff ? 255 : 1))
+		return ERANGE;
+
+	mutex_enter(&sc->sc_i2c_lock);
+	if (ctl->mask == 0xff)
+		value = group->control->value;
+	else {
+		error = vino_cdmc_read(sc, ctl->reg, &value);
+		if (error == 0) {
+			if (group->control->value)
+				value |= ctl->mask;
+			else
+				value &= ~ctl->mask;
+		}
+	}
+	if (error == 0)
+		error = vino_cdmc_write(sc, ctl->reg, value);
+	mutex_exit(&sc->sc_i2c_lock);
+	return error;
+}
+
+/*
+ * The SGI video service opens a control descriptor for the whole session.
+ * Its select() must not consume frames or wake up when the capture engine
+ * has data. Native readers and writers continue to use video(4).
+ */
+static int
+vinoctl_open(dev_t dev, int flags, int fmt, struct lwp *l)
+{
+	device_t dv = device_find_by_driver_unit_acquire("vino", minor(dev));
+	struct vino_softc *sc;
+	int error;
+
+	if (dv == NULL)
+		return ENXIO;
+	sc = device_private(dv);
+	if (sc->sc_videodev == NULL) {
+		device_release(dv);
+		return ENXIO;
+	}
+	mutex_enter(&sc->sc_lock);
+	if (sc->sc_control_open)
+		error = EBUSY;
+	else {
+		sc->sc_control_open = true;
+		error = 0;
+	}
+	mutex_exit(&sc->sc_lock);
+	device_release(dv);
+	return error;
+}
+
+static int
+vinoctl_close(dev_t dev, int flags, int fmt, struct lwp *l)
+{
+	device_t dv = device_find_by_driver_unit_acquire("vino", minor(dev));
+	struct vino_softc *sc;
+
+	if (dv == NULL)
+		return ENXIO;
+	sc = device_private(dv);
+	mutex_enter(&sc->sc_lock);
+	memset(sc->sc_routes, 0, sizeof(sc->sc_routes));
+	sc->sc_watched_route = 0;
+	sc->sc_capture_ready = false;
+	sc->sc_control_open = false;
+	mutex_exit(&sc->sc_lock);
+	device_release(dv);
+	return 0;
+}
+
+/* Route negotiation precedes buffer registration and does not start DMA. */
+static int
+vinoctl_route(struct vino_softc *sc, u_long cmd, void *data)
+{
+	struct vino_route *r = data;
+	int channel, drain, free_drain = -1;
+	unsigned used = 0;
+
+	KASSERT(mutex_owned(&sc->sc_lock));
+	if (cmd == VINOIOC_DISCONNECT) {
+		drain = r->drain;
+		if (drain < 0 || drain >= __arraycount(sc->sc_routes))
+			return EINVAL;
+		if (r->cookie == 0 || r->cookie == sc->sc_routes[drain].cookie) {
+			if (sc->sc_watched_route == sc->sc_routes[drain].cookie) {
+				sc->sc_watched_route = 0;
+				sc->sc_capture_ready = false;
+			}
+			sc->sc_routes[drain].cookie = 0;
+		}
+		return 0;
+	}
+	if (!sc->sc_indycam)
+		return ENXIO;
+	channel = r->channel;
+	if (channel < 0 || channel > 2)
+		return EINVAL;
+	for (drain = 0; drain < __arraycount(sc->sc_routes); drain++) {
+		if (sc->sc_routes[drain].cookie != 0)
+			used |= 1U << sc->sc_routes[drain].channel;
+		else if (free_drain < 0)
+			free_drain = drain;
+	}
+	if (channel == 2)
+		channel = (used & 1) != 0;
+	if (free_drain < 0 || (used & (1U << channel)))
+		return EBUSY;
+	if (++sc->sc_route_cookie == 0)
+		++sc->sc_route_cookie;
+	r->channel = channel;
+	r->drain = free_drain;
+	r->cookie = sc->sc_route_cookie;
+	sc->sc_routes[free_drain] = *r;
+	return 0;
+}
+
+static int
+vinoctl_ioctl(dev_t dev, u_long cmd, void *data, int flags, struct lwp *l)
+{
+	struct v4l2_control *vctl = data;
+	struct video_control ctl;
+	struct video_control_group group;
+	device_t dv;
+	int error;
+
+	if (cmd == VINOIOC_CONNECT || cmd == VINOIOC_DISCONNECT ||
+	    cmd == VINOIOC_SETEVENTMASK || cmd == VINOIOC_GETEVENTS ||
+	    cmd == VINOIOC_WATCH_CAPTURE) {
+		dv = device_find_by_driver_unit_acquire("vino", minor(dev));
+		if (dv == NULL)
+			return ENXIO;
+		struct vino_softc *sc = device_private(dv);
+		mutex_enter(&sc->sc_lock);
+		error = 0;
+		switch (cmd) {
+		case VINOIOC_SETEVENTMASK:
+			sc->sc_event_mask = *(uint32_t *)data;
+			break;
+		case VINOIOC_WATCH_CAPTURE: {
+			int drain = *(int *)data;
+			if (drain == -1)
+				sc->sc_watched_route = 0;
+			else if ((unsigned)drain >= __arraycount(sc->sc_routes) ||
+			    sc->sc_routes[drain].cookie == 0) {
+				error = EINVAL;
+				break;
+			} else
+				sc->sc_watched_route = sc->sc_routes[drain].cookie;
+			sc->sc_capture_ready = false;
+			break;
+		}
+		case VINOIOC_GETEVENTS: {
+			struct vino_events *ev = data;
+			ev->mask = sc->sc_event_mask;
+			ev->pending = sc->sc_capture_ready ? ev->mask & VINO_EVENT_FRAME : 0;
+			sc->sc_capture_ready = false;
+			break;
+		}
+		default:
+			error = vinoctl_route(sc, cmd, data);
+			break;
+		}
+		mutex_exit(&sc->sc_lock);
+		device_release(dv);
+		return error;
+	}
+	if (cmd != VIDIOC_G_CTRL && cmd != VIDIOC_S_CTRL)
+		return ENOTTY;
+	if (cmd == VIDIOC_S_CTRL && (flags & FWRITE) == 0)
+		return EBADF;
+	switch (vctl->id) {
+	case V4L2_CID_AUTOGAIN:
+		ctl.control_id = VIDEO_CONTROL_GAIN_AUTO;
+		break;
+	case V4L2_CID_AUTO_WHITE_BALANCE:
+		ctl.control_id = VIDEO_CONTROL_WHITE_BALANCE_AUTO;
+		break;
+	case V4L2_CID_GAIN:
+		ctl.control_id = VIDEO_CONTROL_GAIN;
+		break;
+	default:
+		return EINVAL;
+	}
+	group.group_id = ctl.group_id = ctl.control_id;
+	group.length = 1;
+	group.control = &ctl;
+	dv = device_find_by_driver_unit_acquire("vino", minor(dev));
+	if (dv == NULL)
+		return ENXIO;
+	if (cmd == VIDIOC_S_CTRL) {
+		ctl.value = vctl->value;
+		error = vino_set_control(device_private(dv), &group);
+	} else {
+		error = vino_get_control(device_private(dv), &group);
+		if (error == 0)
+			vctl->value = ctl.value;
+	}
+	device_release(dv);
+	return error;
+}
+
+static int
+vinoctl_poll(dev_t dev, int events, struct lwp *l)
+{
+	device_t dv = device_find_by_driver_unit_acquire("vino", minor(dev));
+	int revents = 0;
+
+	if (dv == NULL)
+		return POLLHUP;
+	struct vino_softc *sc = device_private(dv);
+	mutex_enter(&sc->sc_lock);
+	if (events & (POLLIN | POLLRDNORM)) {
+		if (sc->sc_capture_ready && (sc->sc_event_mask & VINO_EVENT_FRAME))
+			revents = events & (POLLIN | POLLRDNORM);
+		else
+			selrecord(l, &sc->sc_capture_sel);
+	}
+	mutex_exit(&sc->sc_lock);
+	device_release(dv);
+	return revents;
+}
+
+const struct cdevsw vinoctl_cdevsw = {
+	.d_open = vinoctl_open,
+	.d_close = vinoctl_close,
+	.d_read = noread,
+	.d_write = nowrite,
+	.d_ioctl = vinoctl_ioctl,
+	.d_stop = nostop,
+	.d_tty = notty,
+	.d_poll = vinoctl_poll,
+	.d_mmap = nommap,
+	.d_kqfilter = nokqfilter,
+	.d_discard = nodiscard,
+	.d_flag = D_OTHER | D_MPSAFE,
+};
+
 static int
 vino_enum_input(void *addr, uint32_t index, struct video_input *vi)
 {
+	struct vino_softc *sc = addr;
+
 	if (index != 0)
 		return EINVAL;
 	strlcpy(vi->name, "IndyCam", sizeof(vi->name));
@@ -502,7 +916,7 @@ vino_enum_input(void *addr, uint32_t index, struct video_input *vi)
 	vi->audiomask = 0;
 	vi->tuner_index = 0;
 	vi->standards = 0;
-	vi->status = 0;
+	vi->status = sc->sc_indycam ? 0 : VIDEO_STATUS_NO_SIGNAL;
 	return 0;
 }
 
