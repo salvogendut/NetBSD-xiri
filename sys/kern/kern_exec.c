@@ -1087,6 +1087,9 @@ credexec(struct lwp *l, struct execve_data *data)
 		 * Mark the process as SUGID before we do
 		 * anything that might block.
 		 */
+		mutex_enter(&proc_lock);
+		p->p_lflag &= ~PL_ORPHANHUP;
+		mutex_exit(&proc_lock);
 		proc_crmod_enter();
 		proc_crmod_leave(NULL, NULL, true);
 		if (data->ed_argc == 0) {

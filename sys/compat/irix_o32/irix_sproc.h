@@ -47,6 +47,11 @@ struct irix_usync_args {
 };
 int irix_usync_cntl(struct lwp *, const void *, register_t *);
 void irix_usync_release(struct irix_process *);
+struct irix_gate_key;
+int irix_share_usync(struct irix_process *, struct irix_gate_key *, bool, bool);
+int irix_usync_group_op(struct irix_usync_state **, kmutex_t *,
+    struct irix_gate_key *, bool, bool);
+void irix_usync_free(struct irix_usync_state *);
 int irix_nsproc(struct lwp *, const void *, register_t *);
 int irix_thread_ctl(struct lwp *, uint32_t, uint32_t, uint32_t, register_t *);
 void irix_thread_exit(struct lwp *);
@@ -80,6 +85,7 @@ void irix_share_child(struct lwp *);
 bool irix_share_single(struct proc *);
 int irix_local_plan(const struct irix_localset *, vaddr_t, vaddr_t, bool,
     struct irix_localset *);
+int irix_share_break(struct lwp *, struct sys_obreak_args *, register_t *);
 int irix_share_unmap(struct lwp *, vaddr_t, vaddr_t);
 int irix_share_mmap(struct lwp *, struct sys_mmap_args *, register_t *, bool);
 

@@ -190,6 +190,26 @@ sys_exit(struct lwp *l, const struct sys_exit_args *uap, register_t *retval)
 	return (0);
 }
 
+/* A compat process may opt in for its current parent. fork1 initializes
+ * p_lflag in the child, so this request is never inherited. */
+void
+proc_request_orphanhup(struct proc *p)
+{
+	mutex_enter(&proc_lock);
+	p->p_lflag |= PL_ORPHANHUP;
+	mutex_exit(&proc_lock);
+}
+
+static void
+proc_orphanhup(struct proc *child)
+{
+	KASSERT(mutex_owned(&proc_lock));
+	if (child->p_lflag & PL_ORPHANHUP) {
+		child->p_lflag &= ~PL_ORPHANHUP;
+		psignal(child, SIGHUP);
+	}
+}
+
 /*
  * Exit: deallocate address space and other resources, change proc state
  * to zombie, and unlink proc from allproc and parent's lists.  Save exit
@@ -448,8 +468,10 @@ exit1(struct lwp *l, int exitcode, int signo)
 	if (__predict_false(p->p_slflag & PSL_CHTRACED)) {
 		struct proc *q;
 		PROCLIST_FOREACH(q, &allproc) {
-			if (q->p_opptr == p)
+			if (q->p_opptr == p) {
 				q->p_opptr = NULL;
+				proc_orphanhup(q);
+			}
 		}
 		PROCLIST_FOREACH(q, &zombproc) {
 			if (q->p_opptr == p)
@@ -484,8 +506,10 @@ exit1(struct lwp *l, int exitcode, int signo)
 			} else
 				proc_reparent(child, initproc);
 			killproc(child, "orphaned traced process");
-		} else
+		} else {
 			proc_reparent(child, initproc);
+			proc_orphanhup(child);
+		}
 	}
 
 	/*

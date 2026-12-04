@@ -24,7 +24,7 @@
  * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* Two-member, single-LWP share groups, measured against IRIX 6.5.22m.
+/* Single-LWP share groups. The Indy recorder creates nested PR_SALL workers.
  * No FORK_SHAREVM: PRDA and preexisting LOCAL mappings remain private.
  * Group lock order is group -> UVM map; no process lookup under that lock.
  * Each member holds its old vmspace until the exec/exit emulation hook, so
@@ -76,7 +76,8 @@ struct irix_share {
 	LIST_HEAD(, irix_mirror) mirrors;
 	kmutex_t lock;
 	kcondvar_t cv;
-	struct irix_process *member[2];
+	struct irix_process *member[8];
+	struct irix_usync_state *usync;
 	unsigned count;
 };
 struct irix_inherit {
@@ -211,7 +212,7 @@ irix_share_fork(struct proc *child, struct lwp *parent)
 		return;
 	struct irix_share *g = old->share;
 	KASSERT(mutex_owned(&g->lock));
-	KASSERT(g->count == 1);
+	KASSERT(g->count < __arraycount(g->member));
 	if (s->flags & PR_SADDR)
 		irix_restore_inherit(child->p_vmspace, s);
 	ip->share = g;
@@ -226,7 +227,12 @@ irix_share_fork(struct proc *child, struct lwp *parent)
 	ip->stack_base = s->stack_base;
 	ip->stack_size = s->stack_size;
 	ip->stack_top = s->stack_top;
-	g->member[g->member[0] == NULL ? 0 : 1] = ip;
+	for (unsigned i = 0; i < __arraycount(g->member); i++) {
+		if (g->member[i] == NULL) {
+			g->member[i] = ip;
+			break;
+		}
+	}
 	g->count++;
 }
 
@@ -265,7 +271,7 @@ irix_share_leave(struct proc *p)
 		ip->unblock->blocked = false;
 		cv_broadcast(&g->cv);
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < __arraycount(g->member); i++) {
 		struct irix_process *peer = g->member[i];
 		if (peer == ip) {
 			g->member[i] = NULL;
@@ -283,7 +289,7 @@ irix_share_leave(struct proc *p)
 	}
 	/* A survivor keeps its mappings. A later pairing starts a new list. */
 	struct irix_mirror *m;
-	while ((m = LIST_FIRST(&g->mirrors)) != NULL) {
+	while (g->count <= 2 && (m = LIST_FIRST(&g->mirrors)) != NULL) {
 		LIST_REMOVE(m, entries);
 		kmem_free(m, sizeof(*m));
 	}
@@ -294,13 +300,30 @@ irix_share_leave(struct proc *p)
 	mutex_exit(&g->lock);
 	uvmspace_free(vm);
 	if (last) {
+		irix_usync_free(g->usync);
 		cv_destroy(&g->cv);
 		mutex_destroy(&g->lock);
 		kmem_free(g, sizeof(*g));
 	}
 }
 
-/* Only the calling member and its current peer can be targets. This is a
+/* A member holds a reference to its group throughout an interruptible wait.
+ * All full-share workers join the same wait queue. Unrelated groups never do. */
+int
+irix_share_usync(struct irix_process *ip, struct irix_gate_key *key, bool wake,
+    bool one_waiter)
+{
+	struct irix_share *g = ip->share;
+	int error = EOPNOTSUPP;
+
+	mutex_enter(&g->lock);
+	if (ip->sharemask == PR_SALL)
+		error = irix_usync_group_op(&g->usync, &g->lock, key, wake, one_waiter);
+	mutex_exit(&g->lock);
+	return error;
+}
+
+/* Only members of the calling process's group can be targets. This is a
  * bounded policy, not a general pid-based procblk implementation. Pointers
  * are group-owned and cleared on departure, so PID reuse cannot redirect an
  * armed unblock to an unrelated process. */
@@ -312,6 +335,11 @@ irix_share_prctl(struct lwp *l, uint32_t option, uint32_t pid, register_t *rval)
 	struct irix_process *target = NULL;
 	int error = 0;
 
+	if (option == 12) { /* PR_TERMCHILD */
+		proc_request_orphanhup(l->l_proc);
+		*rval = 0;
+		return 0;
+	}
 	if (option != 2 && option != 6 && option != 13 && option != 14)
 		return ENOSYS;
 	if (g == NULL) {
@@ -324,7 +352,7 @@ irix_share_prctl(struct lwp *l, uint32_t option, uint32_t pid, register_t *rval)
 	mutex_enter(&g->lock);
 	if (pid == 0 || pid == (uint32_t)l->l_proc->p_pid)
 		target = ip;
-	for (unsigned i = 0; i < 2; i++)
+	for (unsigned i = 0; i < __arraycount(g->member); i++)
 		if (g->member[i] && (uint32_t)g->member[i]->proc->p_pid == pid)
 			target = g->member[i];
 	if (option == 14)
@@ -358,7 +386,7 @@ irix_procblk(struct lwp *l, const void *args, register_t *rval)
 	if (g == NULL)
 		return ESRCH;
 	mutex_enter(&g->lock);
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < __arraycount(g->member); i++) {
 		struct irix_process *target = g->member[i];
 		if (target && target->proc->p_pid == SCARG(uap, pid)) {
 			/* Do not pretend to implement procblk's general counting
@@ -378,14 +406,50 @@ irix_procblk(struct lwp *l, const void *args, register_t *rval)
 	return error;
 }
 
+/* Publish a newly allocated range at exactly the same address in each
+ * participating VM. On failure remove only reservations made by this call.
+ * The caller owns the source and rolls it back separately. */
+static int
+irix_share_range(struct irix_process *ip, vaddr_t address, vsize_t length)
+{
+	struct irix_share *g = ip->share;
+	unsigned installed = 0;
+	int error = 0;
+
+	KASSERT(mutex_owned(&g->lock));
+	for (unsigned i = 0; i < __arraycount(g->member); i++) {
+		struct irix_process *peer = g->member[i];
+		if (peer == NULL || peer == ip ||
+		    !(peer->sharemask & ip->sharemask & PR_SADDR))
+			continue;
+		struct vm_map *map = &peer->vm->vm_map;
+		rlim_t limit = peer->proc->p_rlimit[RLIMIT_AS].rlim_cur;
+		vaddr_t alias = address;
+
+		if (length > limit || map->size > limit - length ||
+		    !uvm_map_reserve(map, length, address, 0, &alias, UVM_FLAG_FIXED)) {
+			error = ENOMEM;
+			break;
+		}
+		installed |= 1U << i;
+		error = uvm_map_extract(&ip->vm->vm_map, address, length, map,
+		    &alias, UVM_EXTRACT_RESERVED | UVM_EXTRACT_CONTIG);
+		if (error)
+			break;
+	}
+	if (error)
+		for (unsigned i = 0; i < __arraycount(g->member); i++)
+			if (installed & (1U << i))
+				uvm_unmap(&g->member[i]->vm->vm_map, address, address + length);
+	return error;
+}
+
 int
 irix_share_mmap(struct lwp *l, struct sys_mmap_args *args, register_t *rval,
     bool filegrow)
 {
 	struct irix_process *ip = l->l_proc->p_emuldata;
 	struct irix_share *g = ip->share;
-	struct irix_process *peer = NULL;
-	vaddr_t address;
 	vsize_t length = round_page(SCARG(args, len));
 	int error;
 
@@ -396,39 +460,87 @@ irix_share_mmap(struct lwp *l, struct sys_mmap_args *args, register_t *rval,
 		error = EOPNOTSUPP;
 		goto out;
 	}
-	for (unsigned i = 0; i < 2; i++)
-		if (g->member[i] && g->member[i] != ip &&
-		    (g->member[i]->sharemask & ip->sharemask & PR_SADDR))
-			peer = g->member[i];
-	if (peer && (length > peer->proc->p_rlimit[RLIMIT_AS].rlim_cur ||
-	    peer->vm->vm_map.size > peer->proc->p_rlimit[RLIMIT_AS].rlim_cur - length)) {
-		error = ENOMEM;
-		goto out;
-	}
 	error = uvm_mmapfile(l, args, rval, filegrow);
-	if (error || peer == NULL)
+	if (error || g->count == 1 || !(ip->sharemask & PR_SADDR))
 		goto out;
-	address = *rval;
-	vaddr_t alias = address;
-	/* A non-replacing exact reservation: never overwrite a peer's LOCAL
-	 * mapping. Failed extraction and source allocation are both rolled
-	 * back below. No other member can mutate these maps here. */
-	if (!uvm_map_reserve(&peer->vm->vm_map, length, address, 0, &alias,
-	    UVM_FLAG_FIXED))
-		error = ENOMEM;
-	else {
-		error = uvm_map_extract(&ip->vm->vm_map, address, length,
-		    &peer->vm->vm_map, &alias, UVM_EXTRACT_RESERVED | UVM_EXTRACT_CONTIG);
-		if (error)
-			uvm_unmap(&peer->vm->vm_map, address, address + length);
+	bool shared = false;
+	for (unsigned i = 0; i < __arraycount(g->member); i++)
+		if (g->member[i] && g->member[i] != ip &&
+		    (g->member[i]->sharemask & PR_SADDR))
+			shared = true;
+	if (shared) {
+		vaddr_t address = *rval;
+		error = irix_share_range(ip, address, length);
+		if (error) {
+			uvm_unmap(&ip->vm->vm_map, address, address + length);
+		} else {
+			struct irix_mirror *m = kmem_alloc(sizeof(*m), KM_SLEEP);
+			m->start = address;
+			m->end = address + length;
+			LIST_INSERT_HEAD(&g->mirrors, m, entries);
+		}
 	}
+out:
+	mutex_exit(&g->lock);
+	return error;
+}
+
+/* The recorder grows its shared heap after starting the first I/O worker.
+ * Shrink can cover pre-existing fixed mappings and is deliberately refused. */
+int
+irix_share_break(struct lwp *l, struct sys_obreak_args *args, register_t *rval)
+{
+	struct irix_process *ip = l->l_proc->p_emuldata;
+	struct irix_share *g = ip->share;
+	struct vmspace *vm = l->l_proc->p_vmspace;
+	vaddr_t base = (vaddr_t)vm->vm_daddr;
+	vaddr_t end = round_page((vaddr_t)SCARG(args, nsize));
+	vaddr_t old;
+	int error = EOPNOTSUPP;
+
+	if (g == NULL)
+		return error;
+	mutex_enter(&g->lock);
+	old = base + ptoa(vm->vm_dsize);
+	if (end < old || ip->sharemask != PR_SALL)
+		goto out;
+	for (unsigned i = 0; i < __arraycount(g->member); i++) {
+		struct irix_process *peer = g->member[i];
+		if (!peer)
+			continue;
+		if (peer->sharemask != PR_SALL || peer->vm->vm_daddr != vm->vm_daddr ||
+		    peer->vm->vm_dsize != vm->vm_dsize)
+			goto out;
+		rlim_t limit = peer->proc->p_rlimit[RLIMIT_AS].rlim_cur;
+		if (end - base > peer->proc->p_rlimit[RLIMIT_DATA].rlim_cur ||
+		    end - old > limit || peer->vm->vm_map.size > limit - (end - old)) {
+			error = ENOMEM;
+			goto out;
+		}
+	}
+	if (end == old) {
+		*rval = 0;
+		error = 0;
+		goto out;
+	}
+	error = sys_obreak(l, args, rval);
+	if (error)
+		goto out;
+	error = irix_share_range(ip, old, end - old);
 	if (error) {
-		uvm_unmap(&ip->vm->vm_map, address, address + length);
+		struct sys_obreak_args undo = { 0 };
+		SCARG(&undo, nsize) = (void *)old;
+		(void)sys_obreak(l, &undo, rval);
 	} else {
-		struct irix_mirror *m = kmem_alloc(sizeof(*m), KM_SLEEP);
-		m->start = address;
-		m->end = address + length;
-		LIST_INSERT_HEAD(&g->mirrors, m, entries);
+		for (unsigned i = 0; i < __arraycount(g->member); i++) {
+			struct irix_process *peer = g->member[i];
+			if (peer == NULL || peer == ip)
+				continue;
+			mutex_enter(&peer->proc->p_auxlock);
+			peer->vm->vm_dsize = vm->vm_dsize;
+			mutex_exit(&peer->proc->p_auxlock);
+		}
+		*rval = 0;
 	}
 out:
 	mutex_exit(&g->lock);
@@ -451,9 +563,10 @@ irix_share_unmap(struct lwp *l, vaddr_t start, vaddr_t end)
 	LIST_FOREACH(m, &g->mirrors, entries) {
 		if (m->start != start || m->end != end)
 			continue;
-		KASSERT(g->count == 2);
-		for (unsigned i = 0; i < 2; i++)
-			uvm_unmap(&g->member[i]->vm->vm_map, start, end);
+		KASSERT(g->count >= 2);
+		for (unsigned i = 0; i < __arraycount(g->member); i++)
+			if (g->member[i] != NULL)
+				uvm_unmap(&g->member[i]->vm->vm_map, start, end);
 		LIST_REMOVE(m, entries);
 		kmem_free(m, sizeof(*m));
 		error = 0;
@@ -472,7 +585,7 @@ irix_spawn(struct lwp *l, uint32_t entry, uint32_t flags, uint32_t argument,
 	struct vm_map *map = &p->p_vmspace->vm_map;
 	struct irix_spawn *s;
 	struct irix_share *g;
-	bool newgroup = false, valid;
+	bool newgroup = false, valid, stack_shared = false;
 	int error, forkflags = 0;
 
 	/*
@@ -485,7 +598,8 @@ irix_spawn(struct lwp *l, uint32_t entry, uint32_t flags, uint32_t argument,
 	     (flags & PR_SALL) != (PR_SALL & ~PR_SID) &&
 	     (flags & ~(PR_NOLIBC | PR_BLOCK | PR_SADDR | PR_SFDS)) != 0))
 		return EOPNOTSUPP;
-	if (!irix_share_single(p) || ip->threads || ip->stack_top != 0 ||
+	if (p->p_nlwps != 1 || ip->prda_window || ip->threads ||
+	    p->p_vmspace->vm_refcnt != (ip->share ? 2 : 1) ||
 	    (p->p_slflag & PSL_TRACED) || (map->flags & VM_MAP_WIREFUTURE))
 		return EOPNOTSUPP;
 	if (entry == 0 || entry >= IRIX_VM_MAX || (entry & 3) ||
@@ -512,26 +626,7 @@ irix_spawn(struct lwp *l, uint32_t entry, uint32_t flags, uint32_t argument,
 	s->argument = argument;
 	s->flags = flags;
 	s->stack_top = sp & ~15U;
-	if (sp == 0) {
-		struct sys_mmap_args mm = { 0 };
-		register_t address[2];
-		SCARG(&mm, len) = round_page(len);
-		SCARG(&mm, prot) = PROT_READ | PROT_WRITE;
-		SCARG(&mm, flags) = MAP_ANON | MAP_PRIVATE;
-		SCARG(&mm, fd) = -1;
-		error = sys_mmap(l, &mm, address);
-		if (error)
-			goto free_spawn;
-		s->stack_base = address[0];
-		s->stack_size = round_page(len);
-		s->stack_top = s->stack_base + s->stack_size;
-	}
 	ip->proc = p;
-	if (flags & PR_SADDR) {
-		error = irix_prepare_inherit(ip, s);
-		if (error)
-			goto unmap_stack;
-	}
 	g = ip->share;
 	if (g == NULL) {
 		g = kmem_zalloc(sizeof(*g), KM_SLEEP);
@@ -546,6 +641,45 @@ irix_spawn(struct lwp *l, uint32_t entry, uint32_t flags, uint32_t argument,
 		newgroup = true;
 	}
 	mutex_enter(&g->lock);
+	if (ip->stack_top != 0 || g->count > 1) {
+		if (g->count == __arraycount(g->member) ||
+		    (flags & PR_SALL) != PR_SALL) {
+			error = EOPNOTSUPP;
+			goto release_group;
+		}
+		for (unsigned i = 0; i < __arraycount(g->member); i++) {
+			if (g->member[i] && g->member[i]->sharemask != PR_SALL) {
+				error = EOPNOTSUPP;
+				goto release_group;
+			}
+		}
+	}
+
+	if (sp == 0) {
+		struct sys_mmap_args mm = { 0 };
+		register_t address[2];
+		SCARG(&mm, len) = round_page(len);
+		SCARG(&mm, prot) = PROT_READ | PROT_WRITE;
+		SCARG(&mm, flags) = MAP_ANON | MAP_PRIVATE;
+		SCARG(&mm, fd) = -1;
+		error = sys_mmap(l, &mm, address);
+		if (error)
+			goto release_group;
+		s->stack_base = address[0];
+		s->stack_size = round_page(len);
+		s->stack_top = s->stack_base + s->stack_size;
+	}
+	if (s->stack_size && g->count > 1) {
+		error = irix_share_range(ip, s->stack_base, s->stack_size);
+		if (error)
+			goto release_group;
+		stack_shared = true;
+	}
+	if (flags & PR_SADDR) {
+		error = irix_prepare_inherit(ip, s);
+		if (error)
+			goto release_group;
+	}
 	ip->spawning = s;
 	ip->blocked = (flags & PR_BLOCK) != 0;
 	if (flags & PR_SFDS)
@@ -567,17 +701,18 @@ irix_spawn(struct lwp *l, uint32_t entry, uint32_t flags, uint32_t argument,
 			break;
 		}
 	}
-	mutex_exit(&g->lock);
-	if (!error) {
-		kmem_free(s, sizeof(*s));
-		return 0;
-	}
-	if (newgroup)
-		irix_share_leave(p);
-unmap_stack:
-	if (s->stack_size)
+release_group:
+	if (error && s->stack_size) {
+		if (stack_shared)
+			for (unsigned i = 0; i < __arraycount(g->member); i++)
+				if (g->member[i] && g->member[i] != ip)
+					uvm_unmap(&g->member[i]->vm->vm_map, s->stack_base,
+					    s->stack_base + s->stack_size);
 		uvm_unmap(map, s->stack_base, s->stack_base + s->stack_size);
-free_spawn:
+	}
+	mutex_exit(&g->lock);
+	if (error && newgroup)
+		irix_share_leave(p);
 	kmem_free(s, sizeof(*s));
 	return error;
 }

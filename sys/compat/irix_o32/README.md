@@ -1541,3 +1541,32 @@ Sound Editor also uses IRIX `fcntl` commands 10 and 11 to size a scratch
 file. Both use the caller's flock layout and set EOF relative to the file
 start, current offset or end. The subsequent file-backed
 `MAP_SHARED | MAP_AUTOGROW` uses the shared-file fault handling described above.
+
+
+### Indy Media Recorder I/O workers
+
+On the Xiri kernel, a single-LWP `PR_SALL` worker can create a second
+generation of workers. A group has eight slots. A new worker receives a
+private PRDA and LOCAL mappings. Other members see its automatically
+allocated stack, new shared mappings and monotonic heap growth. Failed
+reservations are unwound. A leaving member releases its automatic stack
+in the surviving VMs. The previous partial sharing modes remain limited
+to a pair.
+
+`prctl(PR_TERMCHILD)` requests SIGHUP at the exit of the real parent. The
+request is per process, clears on a set-ID exec and starts clear in an
+ordinary fork child. This requires the matching kernel process-exit hook.
+
+The n32 writer uses version 1002 interruptible semaphore waits with policy
+2, zero flags and one waiter per lock. Wakes are handed to an existing
+waiter or saved for later consumption. The table belongs to the share
+group. Anonymous keys retain their amap slot and shared files retain their
+backing object and byte offset. The slot stays stable when another member
+writes elsewhere on the same page. Private PRDA and LOCAL mappings are
+excluded. General inter-process arenas and ordering concurrent policy-2
+waiters are outside this implementation.
+
+IRIX trap 1150 dispatches to NetBSD's MIPS user cache-flush routine after
+checking the guest range. IRIX cacheability changes remain unsupported.
+The Xiri lab's `recorder-workers` probe checks parent notification,
+noninheritance, nested sharing, counted wakes and cache flushing.
