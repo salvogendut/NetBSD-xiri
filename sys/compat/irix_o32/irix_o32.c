@@ -639,13 +639,13 @@ irix_inventory(const struct irix_o32_syssgi_args *uap, register_t *rval)
 	struct {
 		uint32_t next;
 		int32_t class, type, controller, unit, state;
-	} records[3] = {
+	} records[4] = {
 		{ .class = 3, .type = 9,	/* INV_MEMORY, INV_MAIN_MB */
 		  .state = howmany((uint64_t)physmem, (1024 * 1024) / PAGE_SIZE) },
 		{ .class = 9, .type = 5 }	/* INV_SCSI, INV_CDROM */
 	};
 	size_t count;
-	device_t vino;
+	device_t vino, hal;
 	uint32_t rev;
 	bool camera;
 
@@ -674,6 +674,17 @@ irix_inventory(const struct irix_o32_syssgi_args *uap, register_t *rval)
 				count++;
 			}
 			device_release(vino);
+		}
+		hal = device_find_by_driver_unit_acquire("haltwo", 0);
+		if (hal != NULL) {
+			if (prop_dictionary_get_uint32(device_properties(hal),
+			    "hal2-revision", &rev)) {
+				records[count].class = 10; /* INV_AUDIO */
+				records[count].type = 3;   /* INV_AUDIO_A2 */
+				records[count].state = rev;
+				count++;
+			}
+			device_release(hal);
 		}
 		count = uimin(count, SCARG(uap, arg3) / sizeof(records[0]));
 		*rval = count * sizeof(records[0]);
@@ -2255,12 +2266,13 @@ irix_sysmp_memory(struct irix_rminfo *rm)
  * Use the native scheduler, including its credential check. Only change
  * the calling worker and never overwrite an unrelated real-time policy. */
 static int
-irix_ndpri(struct lwp *l, uint32_t pid, uint32_t priority, register_t *rval)
+irix_ndpri(struct lwp *l, uint32_t pid, uint32_t priority, bool query,
+    register_t *rval)
 {
 	struct sched_param param;
 	int policy, error;
 
-	if (pid != 0 || (priority != 39 && priority != 0))
+	if (pid != 0 || (!query && priority != 39 && priority != 0))
 		return EOPNOTSUPP;
 	error = do_sched_getparam(0, l->l_lid, &policy, &param);
 	if (error)
@@ -2269,7 +2281,7 @@ irix_ndpri(struct lwp *l, uint32_t pid, uint32_t priority, register_t *rval)
 	    (policy != SCHED_RR || param.sched_priority != 0))
 		return EOPNOTSUPP;
 	*rval = policy == SCHED_RR ? 39 : 0;
-	if (priority == *rval)
+	if (query || priority == *rval)
 		return 0;
 	param.sched_priority = priority ? 0 : PRI_NONE;
 	return do_sched_setparam(0, l->l_lid,
@@ -2290,9 +2302,10 @@ irix_o32_sysmp(struct lwp *l, const void *args, register_t *rval)
 
 	switch (command) {
 	case IRIX_MP_SCHED:
-		if (selector != 1)	/* NDPRI */
+		if (selector != 1 && selector != 21) /* NDPRI, GETNDPRI */
 			return EOPNOTSUPP;
-		return irix_ndpri(l, SCARG(uap, arg2), SCARG(uap, arg3), rval);
+		return irix_ndpri(l, SCARG(uap, arg2), SCARG(uap, arg3),
+		    selector == 21, rval);
 	case IRIX_MP_NPROCS:
 		*rval = ncpu;
 		return 0;
