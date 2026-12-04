@@ -3695,7 +3695,12 @@ irix_fcntl(struct lwp *l, const void *args, register_t *rval)
 	case 30: { /* F_DIOINFO: constraints used by genfs_directio on FFS. */
 		const struct {
 			int32_t mem, miniosz, maxiosz;
-		} limits = { DEV_BSIZE, DEV_BSIZE, MAXPHYS };
+		} limits = {
+			DEV_BSIZE, DEV_BSIZE,
+			/* genfs_directio splits a single request into MAXPHYS-sized
+			 * transfers. Offer the 4 MiB request size used by IRIX XFS. */
+			4 * 1024 * 1024
+		};
 		fp = fd_getfile(SCARG(uap, fd));
 		if (fp == NULL)
 			return EBADF;
