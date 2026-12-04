@@ -431,7 +431,7 @@ fifo_transfer(struct dms_file *f, unsigned long cmd, void *arg)
 		}
 		memset(entry, 0, sizeof(uint32_t));
 		q->used++;
-		selnotify(&q->sel, POLLIN, NOTE_SUBMIT);
+		selnotify(&q->sel, POLLIN | POLLRDNORM, NOTE_SUBMIT);
 		break;
 	case IRIX_DMS_FIFO_DEQ:
 		if (q->used == 0) {
@@ -711,10 +711,10 @@ pool_poll(struct dms_pool *p, unsigned threshold)
 }
 
 static int
-fifo_poll(struct dms_fifo *q)
+fifo_poll(struct dms_fifo *q, int events)
 {
 	if (q->used != 0)
-		return POLLIN;
+		return events & (POLLIN | POLLRDNORM);
 	selrecord(curlwp, &q->sel);
 	return 0;
 }
@@ -728,14 +728,14 @@ dms_poll(file_t *fp, int events)
 	rw_enter(&lock, RW_READER);
 	if ((events & POLLOUT) && f->pool != NULL)
 		ready |= pool_poll(f->pool, 1);
-	if ((events & POLLIN) && f->fifo != NULL)
-		ready |= fifo_poll(f->fifo);
+	if ((events & (POLLIN | POLLRDNORM)) && f->fifo != NULL)
+		ready |= fifo_poll(f->fifo, events);
 	for (unsigned i = 0; i < __arraycount(f->watches); i++) {
 		struct dms_watch *w = &f->watches[i];
 		if ((events & POLLOUT) && w->pool != NULL)
 			ready |= pool_poll(w->pool, w->bytes);
-		if ((events & POLLIN) && w->fifo != NULL)
-			ready |= fifo_poll(w->fifo);
+		if ((events & (POLLIN | POLLRDNORM)) && w->fifo != NULL)
+			ready |= fifo_poll(w->fifo, events);
 	}
 	rw_exit(&lock);
 	return ready;
