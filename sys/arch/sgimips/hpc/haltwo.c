@@ -378,7 +378,8 @@ haltwo_attach(device_t parent, device_t self, void *aux)
 	haltwo_write(sc, vol, HAL2_REG_VOL_LEFT, sc->sc_vol_left);
 	haltwo_write(sc, vol, HAL2_REG_VOL_RIGHT, sc->sc_vol_right);
 
-	audio_attach_mi(&haltwo_hw_if, sc, self);
+	if (audio_attach_mi(&haltwo_hw_if, sc, self) != NULL)
+		prop_dictionary_set_uint32(device_properties(self), "hal2-revision", rev);
 
 	if (!pmf_device_register1(self, NULL, NULL, haltwo_shutdown))
 		aprint_error_dev(self,

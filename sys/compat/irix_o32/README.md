@@ -323,10 +323,18 @@ swap-backed and file-cache memory. Activity fields without a native mapping
 are zero. The per-CPU query accepts the CPU record. The two 32-bit ABIs
 share the same layouts. `SGI_INVENT` exposes main memory in MiB and the
 attached LUN-zero SCSI `cd0`, including its bus, target and removable flag.
+When a native HAL2 attaches an audio device, its register revision supplies
+the state of the IRIX `INV_AUDIO/INV_AUDIO_A2` record. SGI Media Recorder
+uses this record to enable the sound port when playing saved movies.
+
 The optical record is available with an empty tray. IRIX `DS_ENTER` accepts
 flat read buffers on a readable native CD descriptor. It translates the
 CD player's inquiry, TOC, subchannel, seek and digital sector reads through
 the native SCSI driver. Data-out and unsupported commands fail.
+
+Media Recorder reads its own scheduling priority using
+`sysmp(MP_SCHED, GETNDPRI, 0)`. The query returns 0 for the native
+time-sharing class or 39 for the supported round-robin class.
 
 CD Player's playback worker requests nondegrading priority 39 with
 `sysmp(MP_SCHED, NDPRI, 0, 39)`. This maps to NetBSD's lowest round-robin
