@@ -35,7 +35,8 @@ struct port {
 	file_t *audio;
 	lwp_t *worker;
 	uint32_t cursor, slots, frames_per_block, rate;
-	uint64_t frames, start_ust, latched_ust;
+	uint64_t frames, lost_frames, start_ust, latched_ust;
+	uint32_t last_drops, hardware_rate;
 	bool stereo, record, stop;
 	int error;
 };
@@ -66,15 +67,18 @@ transfer(void *arg)
 			mutex_exit(&p->lock);
 			break;
 		}
-		p->error = available(p, &count);
-		if (p->error) {
-			selnotify(&p->sel, POLLERR, 0);
-			mutex_exit(&p->lock);
-			break;
-		}
 		uint32_t cursor = p->cursor;
-		count = MIN(count, p->slots - cursor);
-		count = MIN(count, __arraycount(samples));
+		count = __arraycount(samples);
+		if (!p->record) {
+			p->error = available(p, &count);
+			if (p->error) {
+				selnotify(&p->sel, POLLERR, 0);
+				mutex_exit(&p->lock);
+				break;
+			}
+			count = MIN(count, p->slots - cursor);
+			count = MIN(count, __arraycount(samples));
+		}
 		mutex_exit(&p->lock);
 		if (!count) {
 			kpause("hdspidle", false, 1, NULL);
@@ -102,18 +106,33 @@ transfer(void *arg)
 		}
 		if (bytes) {
 			size_t n = bytes / sizeof(*samples);
-			p->cursor = (cursor + n) % p->slots;
 			if (p->record) {
-				/* SGI's standard mono microphone feeds the left
-				 * converter into both slots of the stereo port. */
+				/* Count actual converter output. A nonintegral sample-rate
+				 * ratio yields different frame counts in adjacent blocks.
+				 * Keep the converter running even when the AL ring is full. */
+				p->frames += n / 2;
+				p->error = available(p, &count);
+				if (p->error) {
+					selnotify(&p->sel, POLLERR, 0);
+					mutex_exit(&p->lock);
+					break;
+				}
+				n = MIN(n, count);
+				/* SGI's mono microphone feeds the left converter
+				 * into both slots of its stereo port. */
 				bool stereo = irix_hdsp_microphone_channels() == 2;
 				for (size_t i = 0; i < n; i += 2) {
-					p->ring->pcm[cursor + i] = (int32_t)samples[i] * 256;
-					p->ring->pcm[cursor + i + 1] =
+					p->ring->pcm[cursor] = (int32_t)samples[i] * 256;
+					p->ring->pcm[cursor + 1] =
 					    (int32_t)samples[i + (stereo ? 1 : 0)] * 256;
+					cursor += 2;
+					if (cursor == p->slots)
+						cursor = 0;
 				}
-				atomic_store_release(&p->ring->tail, p->cursor);
+				p->cursor = cursor;
+				atomic_store_release(&p->ring->tail, cursor);
 			} else {
+				p->cursor = (cursor + n) % p->slots;
 				atomic_store_release(&p->ring->head, p->cursor);
 			}
 			uint32_t pending;
@@ -273,10 +292,16 @@ start_track(struct port *p, unsigned rate)
 	error = fp->f_ops->fo_ioctl(fp, AUDIO_GETDEV, &device);
 	if (!error && strcmp(device.name, "HAL2") != 0)
 		error = ENODEV;
-	if (!error && rate == 0) {
+	if (!error && (p->record || rate == 0)) {
 		error = fp->f_ops->fo_ioctl(fp, AUDIO_GETFORMAT, &info);
-		if (!error)
-			rate = p->record ? info.record.sample_rate : info.play.sample_rate;
+		if (!error) {
+			p->hardware_rate = p->record ? info.record.sample_rate :
+			    info.play.sample_rate;
+			if (p->hardware_rate == 0)
+				error = EIO;
+			if (rate == 0)
+				rate = p->hardware_rate;
+		}
 	}
 	if (!error) {
 		AUDIO_INITINFO(&info);
@@ -323,20 +348,35 @@ port_position(struct port *p, bool latch, void *arg)
 		uint64_t ust;
 	} pos;
 	struct audio_offset offset;
+	uint64_t frames;
+	int error;
 
 	if (p->audio == NULL)
 		return EINVAL;
-	int error = p->audio->f_ops->fo_ioctl(p->audio,
-	    p->record ? AUDIO_GETIOFFS : AUDIO_GETOOFFS, &offset);
-	if (error)
-		return error;
-	/* This private native track has a single reader of the offset ioctl.
-	 * Accumulating its block deltas avoids the 32-bit sample-byte wrap. */
-	p->frames += (uint64_t)offset.deltablks * p->frames_per_block;
+
+	if (p->record) {
+		uint32_t drops;
+		error = p->audio->f_ops->fo_ioctl(p->audio, AUDIO_RERROR, &drops);
+		if (error)
+			return error;
+		/* NetBSD counts input overruns in mixer frames, expressed as
+		 * track-format bytes. Convert those genuine gaps only. */
+		p->lost_frames += (uint32_t)(drops - p->last_drops) /
+		    (2 * sizeof(int16_t));
+		p->last_drops = drops;
+		frames = p->frames + p->lost_frames / p->hardware_rate * p->rate +
+		    p->lost_frames % p->hardware_rate * p->rate / p->hardware_rate;
+	} else {
+		error = p->audio->f_ops->fo_ioctl(p->audio, AUDIO_GETOOFFS, &offset);
+		if (error)
+			return error;
+		p->frames += (uint64_t)offset.deltablks * p->frames_per_block;
+		frames = p->frames;
+	}
 	if (latch)
-		p->latched_ust = p->start_ust + p->frames / p->rate * 1000000000 +
-		    p->frames % p->rate * 1000000000 / p->rate;
-	pos.frames = p->frames;
+		p->latched_ust = p->start_ust + frames / p->rate * 1000000000 +
+		    frames % p->rate * 1000000000 / p->rate;
+	pos.frames = frames;
 	pos.head = p->record ? atomic_load_acquire(&p->ring->head) : p->cursor;
 	pos.tail = p->record ? p->cursor : atomic_load_acquire(&p->ring->tail);
 	pos.ust = p->latched_ust;
