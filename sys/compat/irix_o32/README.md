@@ -1543,6 +1543,23 @@ start, current offset or end. The subsequent file-backed
 `MAP_SHARED | MAP_AUTOGROW` uses the shared-file fault handling described above.
 
 
+### Legacy Indy audio clock queries
+
+The original Audio Library uses ioctl 5 on `/dev/hdsp/hdsp0master` for
+`ALgetparams`. Both IRIX ABIs pass an odd word count followed by 32-bit
+parameter/value pairs. The analog input and output clocks come from the
+same source as the newer AL resource query. The legacy codes for 48 kHz
+and 44.1 kHz are 0 and 4. Input and output port counts track acquired
+IRIX streams until close. Xiri exposes the microphone as its analog
+source and has no AES receiver input. Unknown parameter pairs retain
+their caller-supplied values, as on the original Indy.
+
+SGI Media Recorder asks for the input rate, source and digital rate in
+one call. If the call fails the recorder can mistake an untouched word for
+the audio rate and drop most of the video in a stereo movie. The Xiri
+`legacy-clock` and `frame-time` probes exercise the packed reply and
+port lifetimes as an ordinary user.
+
 ### Indy Media Recorder I/O workers
 
 On the Xiri kernel, a single-LWP `PR_SALL` worker can create a second

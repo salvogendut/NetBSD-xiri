@@ -41,6 +41,15 @@ struct port {
 	int error;
 };
 
+/* Legacy AL counts acquired input and output ports across processes. */
+static unsigned acquired_ports[2];
+
+unsigned
+irix_hdsp_acquired_ports(bool record)
+{
+	return atomic_load_relaxed(&acquired_ports[record]);
+}
+
 /* The driver owns head during playback and tail during capture. Never use
  * a user-written cursor to address kernel memory. Keep one frame empty. */
 static int
@@ -196,6 +205,7 @@ port_close(file_t *fp)
 		p->stop = true;
 		mutex_exit(&p->lock);
 		kthread_join(p->worker);
+		atomic_dec_uint(&acquired_ports[p->record]);
 	}
 	if (p->audio)
 		closef(p->audio);
@@ -432,6 +442,8 @@ irix_hdsp_pcm_ioctl(int fd, uint32_t cmd, void *arg, register_t *rval)
 		error = start_track(p, irix_hdsp_rate(p->record));
 		if (error)
 			p->slots = 0;
+		else
+			atomic_inc_uint(&acquired_ports[p->record]);
 		break;
 	default:
 		error = ENOTTY;

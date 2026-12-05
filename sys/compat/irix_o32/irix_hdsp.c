@@ -14,6 +14,7 @@
 #include <dev/audio/audio_if.h>
 #include <compat/irix_o32/irix_hdsp.h>
 
+#define HDSP_GET_LEGACY_PARAMS 5
 #define HDSP_SET_PARAMS 24
 #define HDSP_GET_PARAMS 25
 #define HDSP_QUERY_VALUES 26
@@ -193,6 +194,55 @@ hardware_clock(file_t *fp, bool record, uint32_t *resource, unsigned *rate)
 	case 48000: *resource = CRYSTAL_48000; return 0;
 	default: return ENODEV;
 	}
+}
+
+/* ALgetparams uses 32-bit parameter/value pairs on both o32 and n32.
+ * The word count includes itself. IRIX preserves unknown pairs in a batch. */
+static int
+legacy_params(file_t *fp, void *address, bool capture)
+{
+	uint32_t pairs[62], count, crystal;
+	unsigned rate;
+	int error;
+
+	error = copyin(address, &count, sizeof(count));
+	if (error)
+		return error;
+	if ((count & 1) == 0 || count > 1 + __arraycount(pairs))
+		return EINVAL;
+	size_t bytes = (count - 1) * sizeof(pairs[0]);
+	uint32_t *body = (uint32_t *)address + 1;
+	error = copyin(body, pairs, bytes);
+	if (error)
+		return error;
+
+	for (unsigned i = 0; i < count - 1; i += 2) {
+		switch (pairs[i]) {
+		case 0: /* AL_INPUT_SOURCE */
+			if (capture)
+				pairs[i + 1] = 1; /* microphone */
+			break;
+		case 3: /* AL_INPUT_RATE */
+		case 4: /* AL_OUTPUT_RATE */
+			if (pairs[i] == 3 && !capture)
+				break;
+			error = hardware_clock(fp, pairs[i] == 3, &crystal, &rate);
+			if (error)
+				return error;
+			/* The AL2 driver codes for 48 kHz and 44.1 kHz. */
+			pairs[i + 1] = rate == 48000 ? 0 : 4;
+			break;
+		case 7: /* AL_INPUT_COUNT */
+		case 8: /* AL_OUTPUT_COUNT */
+			pairs[i + 1] = irix_hdsp_acquired_ports(pairs[i] == 7);
+			break;
+		case 20: /* AL_DIGITAL_INPUT_RATE */
+			/* The native capture path exposes the analog input only. */
+			pairs[i + 1] = (uint32_t)-1;
+			break;
+		}
+	}
+	return copyout(pairs, body, bytes);
 }
 
 static bool
@@ -673,6 +723,9 @@ irix_hdsp_ioctl(int fd, uint32_t cmd, void *address, register_t *rval)
 		error = copyout(&minor, address, sizeof(minor));
 		break;
 	}
+	case HDSP_GET_LEGACY_PARAMS:
+		error = legacy_params(fp, address, capture);
+		break;
 	case HDSP_SET_PARAMS:
 	case HDSP_GET_PARAMS:
 		error = params(fp, address, cmd == HDSP_SET_PARAMS, rval, capture);

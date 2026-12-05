@@ -3368,7 +3368,7 @@ irix_ioctl(struct lwp *l, const void *args, register_t *rval)
 	    SCARG(uap, command) == 19 || SCARG(uap, command) == 29)
 		return irix_hdsp_pcm_ioctl(SCARG(uap, fd), SCARG(uap, command),
 		    irix_pointer(SCARG(uap, data)), rval);
-	if (SCARG(uap, command) == 2 ||
+	if (SCARG(uap, command) == 2 || SCARG(uap, command) == 5 ||
 	    (SCARG(uap, command) >= 24 && SCARG(uap, command) <= 28))
 		return irix_hdsp_ioctl(SCARG(uap, fd), SCARG(uap, command),
 		    irix_pointer(SCARG(uap, data)), rval);
