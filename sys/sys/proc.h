@@ -444,6 +444,7 @@ struct proc {
 #define	PL_PPWAIT	0x00000002 /* Parent is waiting for child exec/exit */
 #define	PL_SIGCOMPAT	0x00000004 /* Has used compat signal trampoline */
 #define	PL_ORPHANPG	0x00000008 /* Member of an orphaned pgrp */
+#define	PL_ORPHANHUP	0x00000010 /* Request SIGHUP when the parent exits */
 
 #if defined(_KMEMUSER) || defined(_KERNEL)
 
@@ -530,6 +531,7 @@ int	tsleep(wchan_t, pri_t, const char *, int);
 int	mtsleep(wchan_t, pri_t, const char *, int, kmutex_t *);
 void	wakeup(wchan_t);
 int	kpause(const char *, bool, int, kmutex_t *);
+void	proc_request_orphanhup(struct proc *);
 void	exit1(struct lwp *, int, int) __dead;
 int	kill1(struct lwp *l, pid_t pid, ksiginfo_t *ksi, register_t *retval);
 int	do_sys_wait(int *, int *, int, struct rusage *);

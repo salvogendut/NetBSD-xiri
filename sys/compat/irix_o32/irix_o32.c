@@ -124,6 +124,7 @@
 #include <netinet/tcp.h>
 #include <uvm/uvm.h>
 #include <uvm/uvm_extern.h>
+#include <mips/cachectl.h>
 #include <mips/locore.h>
 #include <mips/regnum.h>
 #include <mips/userret.h>
@@ -302,6 +303,25 @@ irix_private_pthread_vm(struct proc *p)
 	    p->p_vmspace->vm_refcnt == 1;
 }
 
+struct irix_cacheflush_args {
+	syscallarg(uint32_t) address;
+	syscallarg(uint32_t) length;
+	syscallarg(int32_t) cache;
+};
+
+static int
+irix_cacheflush(struct lwp *l, const void *args, register_t *rval)
+{
+	const struct irix_cacheflush_args *uap = args;
+	vaddr_t start = SCARG(uap, address);
+	size_t len = SCARG(uap, length);
+
+	if (start >= IRIX_MAXUSER_ADDRESS || len > IRIX_MAXUSER_ADDRESS - start)
+		return EFAULT;
+	*rval = 0;
+	return mips_user_cacheflush(l->l_proc, start, len, SCARG(uap, cache));
+}
+
 static int
 irix_o32_break(struct lwp *l, const void *args, register_t *rval)
 {
@@ -314,14 +334,15 @@ irix_o32_break(struct lwp *l, const void *args, register_t *rval)
 	const bool threaded = irix_private_pthread_vm(p);
 	int error;
 
-	if (!threaded && !irix_share_single(p))
-		return EOPNOTSUPP;
-
 	/* Bound page rounding and prevent vm_dsize underflow on a request
 	 * below the data segment. Native obreak enforces RLIMIT_DATA and
 	 * refuses to replace an existing mapping while growing the heap. */
 	if (end < (vaddr_t)vm->vm_daddr || end > IRIX_MAXUSER_ADDRESS - PAGE_MASK)
 		return ENOMEM;
+	if (!threaded && !irix_share_single(p)) {
+		SCARG(&native, nsize) = irix_pointer(end);
+		return irix_share_break(l, &native, rval);
+	}
 	if (threaded) {
 		const vaddr_t next = round_page(end);
 		vaddr_t current;
@@ -4985,6 +5006,8 @@ static struct sysent irix_o32_sysent[] = {
 		.sy_flags = SYCALL_ARG_PTR,
 		.sy_call = irix_o32_mprotect,
 	},
+	[150] = { .sy_narg = 3, .sy_argsize = sizeof(struct irix_cacheflush_args),
+	    .sy_flags = SYCALL_ARG_PTR, .sy_call = irix_cacheflush },
 	[153] = {
 		.sy_narg = 2,
 		.sy_argsize = sizeof(struct sys_fchmod_args),
@@ -5018,7 +5041,7 @@ static const char * const irix_o32_syscallnames[__arraycount(irix_o32_sysent)] =
 	[75] = "getrlimit64", [80] = "mkdir", [148] = "getrlimit", [130] = "prctl",
 	[2] = "fork", [129] = "sproc", [204] = "nsproc", [131] = "procblk", [132] = "sprocsp", [20] = "getpid", [164] = "sigprocmask", [166] = "sigpoll", [170] = "waitsys",
 	[47] = "getgid", [54] = "ioctl", [56] = "sysmp", [134] = "mmap", [135] = "munmap",
-	[136] = "mprotect", [137] = "msync", [153] = "fchmod",
+	[136] = "mprotect", [137] = "msync", [150] = "cacheflush", [153] = "fchmod",
 	[158] = "xstat", [159] = "lxstat", [160] = "fxstat", [77] = "nanosleep", [82] = "sginap", [87] = "poll", [91] = "connect",
 	[89] = "accept", [90] = "bind", [96] = "listen",
 	[93] = "getpeername", [94] = "getsockname", [95] = "getsockopt",
@@ -5143,6 +5166,7 @@ irix_o32_syscall(struct lwp *l, uint32_t status, uint32_t cause, vaddr_t pc)
 	case 1136: code = 136; break;
 	case 1137: code = 137; break;
 	case 1148: code = 148; break;
+	case 1150: code = 150; break;
 	case 1153: code = 153; break;
 	case 1155: code = 155; break;
 	case 1146: code = 146; break;

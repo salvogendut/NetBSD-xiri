@@ -386,15 +386,74 @@ struct irix_usync_request {
 	uint16_t policy, flags;
 };
 
+/* A reference to an amap slot is stable when first write materializes or
+ * replaces its anon page. File-backed shared entries use the vnode object
+ * and byte offset. Neither identity can be reused while a grant is pending. */
+struct irix_gate_key {
+	struct vm_amap *amap;
+	struct uvm_object *file;
+	voff_t offset;
+};
+
+static int
+gate_key_acquire(struct irix_process *ip, vaddr_t addr, struct irix_gate_key *key)
+{
+	struct vm_map *map = &ip->vm->vm_map;
+	struct vm_map_entry *e;
+	int error = EOPNOTSUPP;
+
+	if (trunc_page(addr) == IRIX_PRDA_ADDRESS)
+		return EOPNOTSUPP;
+	for (unsigned i = 0; i < ip->local.count; i++)
+		if (addr >= ip->local.range[i].start && addr < ip->local.range[i].end)
+			return EOPNOTSUPP;
+	vm_map_lock_read(map);
+	if (!uvm_map_lookup_entry(map, addr, &e) || UVM_ET_ISSUBMAP(e) ||
+	    (e->protection & UVM_PROT_RW) != UVM_PROT_RW) {
+		error = EFAULT;
+	} else if (e->aref.ar_amap && !UVM_ET_ISNEEDSCOPY(e)) {
+		key->amap = e->aref.ar_amap;
+		key->offset = ptoa(e->aref.ar_pageoff) + (addr - e->start);
+		amap_ref(key->amap, atop(key->offset), 1, 0);
+		error = 0;
+	} else if (!UVM_ET_ISCOPYONWRITE(e) && UVM_ET_ISOBJ(e) &&
+	    e->object.uvm_obj->pgops->pgo_reference &&
+	    e->object.uvm_obj->pgops->pgo_detach) {
+		key->file = e->object.uvm_obj;
+		key->file->pgops->pgo_reference(key->file);
+		key->offset = e->offset + (addr - e->start);
+		error = 0;
+	}
+	vm_map_unlock_read(map);
+	return error;
+}
+
+static void
+gate_key_release(struct irix_gate_key *key)
+{
+	if (key->amap)
+		amap_unref(key->amap, atop(key->offset), 1, false);
+	else if (key->file)
+		key->file->pgops->pgo_detach(key->file);
+}
+
+static bool
+gate_key_equal(const struct irix_gate_key *a, const struct irix_gate_key *b)
+{
+	return a->amap == b->amap && a->file == b->file && a->offset == b->offset;
+}
+
 struct irix_usync_waiter {
 	TAILQ_ENTRY(irix_usync_waiter) link;
 	uint32_t address;
+	const struct irix_gate_key *object;
 	kcondvar_t cv;
 	bool granted;
 };
 
 struct irix_usync_credit {
 	uint32_t address, count;
+	struct irix_gate_key object;
 };
 
 struct irix_usync_state {
@@ -406,29 +465,44 @@ struct irix_usync_state {
 /* Exec/exit run after all peer LWPs have returned from their waits.
  * Fork allocates fresh zeroed emulation state for the child. */
 void
+irix_usync_free(struct irix_usync_state *s)
+{
+	if (s == NULL)
+		return;
+	KASSERT(TAILQ_EMPTY(&s->waiters));
+	for (unsigned int i = 0; i < s->ncredits; i++)
+		gate_key_release(&s->credits[i].object);
+	kmem_free(s, sizeof(*s));
+}
+
+void
 irix_usync_release(struct irix_process *ip)
 {
-	if (ip->usync != NULL) {
-		KASSERT(TAILQ_EMPTY(&ip->usync->waiters));
-		kmem_free(ip->usync, sizeof(*ip->usync));
-		ip->usync = NULL;
-	}
+	irix_usync_free(ip->usync);
+	ip->usync = NULL;
 }
 
 static int
-irix_usync_wait(struct irix_usync_state *s, uint32_t addr, kmutex_t *lock)
+irix_usync_wait(struct irix_usync_state *s, uint32_t addr,
+    const struct irix_gate_key *object, kmutex_t *lock)
 {
 	struct irix_usync_waiter waiter;
 	int error = 0;
 
 	for (unsigned int i = 0; i < s->ncredits; i++) {
-		if (s->credits[i].address != addr)
+		struct irix_usync_credit *c = &s->credits[i];
+		if (object ? !gate_key_equal(&c->object, object) :
+		    c->address != addr)
 			continue;
-		if (--s->credits[i].count == 0)
-			s->credits[i] = s->credits[--s->ncredits];
+		if (--c->count == 0) {
+			if (object)
+				gate_key_release(&c->object);
+			*c = s->credits[--s->ncredits];
+		}
 		return 0;
 	}
 	waiter.address = addr;
+	waiter.object = object;
 	waiter.granted = false;
 	cv_init(&waiter.cv, "irixusyn");
 	TAILQ_INSERT_TAIL(&s->waiters, &waiter, link);
@@ -443,13 +517,15 @@ irix_usync_wait(struct irix_usync_state *s, uint32_t addr, kmutex_t *lock)
 }
 
 static int
-irix_usync_wake(struct irix_usync_state *s, uint32_t addr)
+irix_usync_wake(struct irix_usync_state *s, uint32_t addr,
+    struct irix_gate_key *object)
 {
 	struct irix_usync_waiter *w;
 	struct irix_usync_credit *credit;
 
 	TAILQ_FOREACH(w, &s->waiters, link) {
-		if (w->address != addr)
+		if (object ? !gate_key_equal(w->object, object) :
+		    w->address != addr)
 			continue;
 		TAILQ_REMOVE(&s->waiters, w, link);
 		w->granted = true;
@@ -458,7 +534,8 @@ irix_usync_wake(struct irix_usync_state *s, uint32_t addr)
 	}
 	for (unsigned int i = 0; i < s->ncredits; i++) {
 		credit = &s->credits[i];
-		if (credit->address != addr)
+		if (object ? !gate_key_equal(&credit->object, object) :
+		    credit->address != addr)
 			continue;
 		if (credit->count == UINT_MAX)
 			return EOVERFLOW;
@@ -469,8 +546,37 @@ irix_usync_wake(struct irix_usync_state *s, uint32_t addr)
 		return EAGAIN;
 	credit = &s->credits[s->ncredits++];
 	credit->address = addr;
+	if (object) {
+		/* The prepost owns this reference until it is consumed, even
+		 * if the mapping at the original address is replaced. */
+		credit->object = *object;
+		object->amap = NULL;
+		object->file = NULL;
+	}
 	credit->count = 1;
 	return 0;
+}
+
+/* Called with the share-group mutex held. Each table uses a single key kind.
+ * A waiting process keeps its group's table alive until it returns. */
+int
+irix_usync_group_op(struct irix_usync_state **table, kmutex_t *lock,
+    struct irix_gate_key *object, bool wake, bool one_waiter)
+{
+	KASSERT(mutex_owned(lock));
+	if (*table == NULL) {
+		*table = kmem_zalloc(sizeof(**table), KM_SLEEP);
+		TAILQ_INIT(&(*table)->waiters);
+	}
+	if (wake)
+		return irix_usync_wake(*table, 0, object);
+	if (one_waiter) {
+		struct irix_usync_waiter *w;
+		TAILQ_FOREACH(w, &(*table)->waiters, link)
+			if (gate_key_equal(w->object, object))
+				return EOPNOTSUPP;
+	}
+	return irix_usync_wait(*table, 0, object, lock);
 }
 
 int
@@ -490,8 +596,6 @@ irix_usync_cntl(struct lwp *l, const void *args, register_t *retval)
 	if (p->p_md.md_abi != _MIPS_BSD_API_N32 ||
 	    (op != IRIX_USYNC_INTR_BLOCK && op != IRIX_USYNC_UNBLOCK))
 		return ENOSYS;
-	if (ip->share != NULL || p->p_vmspace->vm_refcnt != 1)
-		return EOPNOTSUPP;
 	if (ptr > INT32_MAX - (sizeof(req) - 1))
 		return EFAULT;
 	error = copyin((const void *)(uintptr_t)ptr, &req, sizeof(req));
@@ -505,9 +609,12 @@ irix_usync_cntl(struct lwp *l, const void *args, register_t *retval)
 		    req.policy, req.flags);
 		ktr_kuser("irix_usync", record, n);
 	}
+	if (p->p_vmspace->vm_refcnt != (ip->share != NULL ? 2 : 1))
+		return EOPNOTSUPP;
 	/* libpthread leaves policy uninitialized on the wake path. */
 	if (req.version != IRIX_USYNC_VERSION || req.flags != 0 ||
-	    (op == IRIX_USYNC_INTR_BLOCK && req.policy != 1))
+	    (op == IRIX_USYNC_INTR_BLOCK && req.policy != 1 &&
+	    !(ip->share != NULL && req.policy == 2)))
 		return EOPNOTSUPP;
 	if (req.addr_hi != 0 || req.addr_lo == 0 || req.addr_lo > INT32_MAX)
 		return EFAULT;
@@ -519,11 +626,23 @@ irix_usync_cntl(struct lwp *l, const void *args, register_t *retval)
 	if (!uvm_map_lookup_entry(map, req.addr_lo, &entry) ||
 	    UVM_ET_ISSUBMAP(entry) || !(entry->protection & VM_PROT_READ))
 		error = EFAULT;
-	else if (entry->inheritance != MAP_INHERIT_COPY)
+	else if (ip->share == NULL && entry->inheritance != MAP_INHERIT_COPY)
 		error = EOPNOTSUPP;
 	vm_map_unlock_read(map);
 	if (error != 0)
 		return error;
+
+	if (ip->share != NULL) {
+		struct irix_gate_key key = { 0 };
+		error = gate_key_acquire(ip, req.addr_lo, &key);
+		if (error)
+			return error;
+		error = irix_share_usync(ip, &key, op == IRIX_USYNC_UNBLOCK,
+		    req.policy == 2);
+		gate_key_release(&key);
+		*retval = 0;
+		return error;
+	}
 
 	mutex_enter(p->p_lock);
 	if (ip->usync == NULL) {
@@ -537,9 +656,9 @@ irix_usync_cntl(struct lwp *l, const void *args, register_t *retval)
 		}
 	}
 	if (op == IRIX_USYNC_INTR_BLOCK)
-		error = irix_usync_wait(ip->usync, req.addr_lo, p->p_lock);
+		error = irix_usync_wait(ip->usync, req.addr_lo, NULL, p->p_lock);
 	else
-		error = irix_usync_wake(ip->usync, req.addr_lo);
+		error = irix_usync_wake(ip->usync, req.addr_lo, NULL);
 	mutex_exit(p->p_lock);
 	if (spare != NULL)
 		kmem_free(spare, sizeof(*spare));
