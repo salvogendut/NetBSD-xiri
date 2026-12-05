@@ -1612,3 +1612,12 @@ A temporary close-on-fork descriptor opened during HDSP setup can leave
 NetBSD's descriptor-table hint set after the descriptor closes. An IRIX
 `sproc` sharing file descriptors checks the live entries when the hint
 is set. A live close-on-fork descriptor still returns `EINVAL`.
+
+### Indy video FIFO readiness
+
+SGI Media Recorder monitors the VINO preview queue through Xt and
+`select(2)`. NetBSD requests `POLLRDNORM` for the read set. A queued
+record makes both the attached FIFO and a registered watcher readable
+until the last record is dequeued. The module also supports clients that
+request `POLLIN` through `poll(2)`. The o32 and n32 FIFO probes checked
+empty, populated and drained queues on original IRIX and XiriBSD.
