@@ -3976,7 +3976,7 @@ audio_track_freq_up(audio_filter_arg_t *arg)
 	u_int step;
 	u_int channels;
 	u_int ch;
-	int srcused;
+	int srcused, srcframes;
 
 	track = arg->context;
 	KASSERT(track);
@@ -4037,7 +4037,11 @@ audio_track_freq_up(audio_filter_arg_t *arg)
 #else
 #define PRINTF(fmt...)	do { } while (0)
 #endif
-	srcused = src->used;
+	/* A recording track can have several hardware blocks queued. Each
+	 * conversion below produces one destination block. */
+	srcframes = uimin(auring_get_contig_used(src),
+	    frame_per_block(track->mixer, &src->fmt));
+	srcused = srcframes;
 	PRINTF("upstart step=%d leap=%d", step, track->freq_leap);
 	PRINTF(" srcused=%d arg->count=%u", src->used, arg->count);
 	PRINTF(" prev=%d curr=%d grad=%d", prev[0], curr[0], grad[0]);
@@ -4046,21 +4050,19 @@ audio_track_freq_up(audio_filter_arg_t *arg)
 	for (i = 0; i < arg->count; i++) {
 		PRINTF("i=%d t=%5d", i, t);
 		if (t >= 65536) {
+			if (srcused == 0)
+				break;
 			for (ch = 0; ch < channels; ch++) {
 				prev[ch] = curr[ch];
 				curr[ch] = *s++;
 				grad[ch] = curr[ch] - prev[ch];
 			}
 			PRINTF(" prev=%d s[%d]=%d",
-			    prev[0], src->used - srcused, curr[0]);
+			    prev[0], srcframes - srcused, curr[0]);
 
 			/* Update */
 			t -= 65536;
 			srcused--;
-			if (srcused < 0) {
-				PRINTF(" break\n");
-				break;
-			}
 		}
 
 		for (ch = 0; ch < channels; ch++) {
@@ -4076,7 +4078,7 @@ audio_track_freq_up(audio_filter_arg_t *arg)
 	}
 	PRINTF("end prev=%d curr=%d\n", prev[0], curr[0]);
 
-	auring_take(src, src->used);
+	auring_take(src, srcframes);
 	auring_push(dst, i);
 
 	/* Adjust */
@@ -4105,7 +4107,7 @@ audio_track_freq_down(audio_filter_arg_t *arg)
 	u_int t;
 	u_int step;
 	u_int ch;
-	u_int channels;
+	u_int channels, srcframes;
 
 	track = arg->context;
 	KASSERT(track);
@@ -4122,6 +4124,8 @@ audio_track_freq_down(audio_filter_arg_t *arg)
 	    "src->head=%d track->mixer->frames_per_block=%d",
 	    src->head, track->mixer->frames_per_block);
 
+	srcframes = uimin(auring_get_contig_used(src),
+	    frame_per_block(track->mixer, &src->fmt));
 	s0 = arg->src;
 	d = arg->dst;
 	t = track->freq_current;
@@ -4131,7 +4135,7 @@ audio_track_freq_down(audio_filter_arg_t *arg)
 	PRINTF(" srcused=%d arg->count=%u", src->used, arg->count);
 	PRINTF(" t=%d\n", t);
 
-	for (i = 0; i < arg->count && t / 65536 < src->used; i++) {
+	for (i = 0; i < arg->count && t / 65536 < srcframes; i++) {
 		const aint_t *s;
 		PRINTF("i=%4d t=%10d", i, t);
 		s = s0 + (t / 65536) * channels;
@@ -4145,7 +4149,7 @@ audio_track_freq_down(audio_filter_arg_t *arg)
 	}
 	t += track->freq_leap;
 	PRINTF("end t=%d\n", t);
-	auring_take(src, src->used);
+	auring_take(src, srcframes);
 	auring_push(dst, i);
 	track->freq_current = t % 65536;
 }
@@ -4930,12 +4934,19 @@ audio_apply_stage(audio_track_t *track, audio_stage_t *stage, bool isfreq)
 	KASSERT(track);
 	KASSERT(stage->filter);
 
+	/* A fractional converted block can end one frame short of the end
+	 * of a stage buffer. Start the next block at zero once its output
+	 * has drained, so the contiguous destination spans the whole block. */
+	if (track->mode == AUMODE_RECORD && track->freq.filter &&
+	    stage->dst->used == 0)
+		stage->dst->head = 0;
 	srccount = auring_get_contig_used(&stage->srcbuf);
 	dstcount = auring_get_contig_free(stage->dst);
 
 	if (isfreq) {
 		KASSERTMSG(srccount > 0, "freq but srccount=%d", srccount);
-		count = uimin(dstcount, track->mixer->frames_per_block);
+		count = uimin(dstcount,
+		    frame_per_block(track->mixer, &stage->dst->fmt));
 	} else {
 		count = uimin(srccount, dstcount);
 	}
@@ -5148,6 +5159,8 @@ audio_track_record(audio_track_t *track)
 	usrbuf = &track->usrbuf;
 	/* usrbuf should be empty. */
 	KASSERT(usrbuf->used == 0);
+	if (track->freq.filter)
+		usrbuf->head = 0;
 	/*
 	 * framesize is always 1 byte or more since all formats supported
 	 * as usrfmt(=output) have 8bit or more stride.
