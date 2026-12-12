@@ -50,6 +50,8 @@ __KERNEL_RCSID(0, "$NetBSD: netbsd32_fs.c,v 1.96 2026/09/20 13:45:00 riastradh E
 #include <sys/vfs_syscalls.h>
 
 #include <fs/cd9660/cd9660_mount.h>
+#include <fs/efs/efs_sb.h>
+#include <fs/efs/efs_mount.h>
 #include <fs/tmpfs/tmpfs_args.h>
 #include <fs/msdosfs/bpb.h>
 #include <fs/msdosfs/msdosfsmount.h>
@@ -789,6 +791,7 @@ netbsd32___mount50(struct lwp *l, const struct netbsd32___mount50_args *uap,
 		struct netbsd32_ufs_args ufs_args;
 		struct netbsd32_mfs_args mfs_args;
 		struct netbsd32_iso_args iso_args;
+		struct netbsd32_efs_args efs_args;
 		struct netbsd32_nfs_args nfs_args;
 		struct netbsd32_msdosfs_args msdosfs_args;
 		struct netbsd32_udf_args udf_args;
@@ -799,6 +802,7 @@ netbsd32___mount50(struct lwp *l, const struct netbsd32___mount50_args *uap,
 		struct ufs_args ufs_args;
 		struct mfs_args mfs_args;
 		struct iso_args iso_args;
+		struct efs_args efs_args;
 		struct nfs_args nfs_args;
 		struct msdosfs_args msdosfs_args;
 		struct udf_args udf_args;
@@ -882,6 +886,21 @@ netbsd32___mount50(struct lwp *l, const struct netbsd32___mount50_args *uap,
 		data_seg = UIO_SYSSPACE;
 		data = &fs_args.ufs_args;
 		data_len = sizeof(fs_args.ufs_args);
+	} else if (strcmp(mtype, MOUNT_EFS) == 0) {
+		if (data_len != 0 && data_len < sizeof(fs_args32.efs_args))
+			return EINVAL;
+		if ((flags & MNT_GETARGS) == 0) {
+			error = copyin(data, &fs_args32.efs_args,
+			    sizeof(fs_args32.efs_args));
+			if (error)
+				return error;
+			fs_args.efs_args.fspec =
+			    NETBSD32PTR64(fs_args32.efs_args.fspec);
+			fs_args.efs_args.version = fs_args32.efs_args.version;
+		}
+		data_seg = UIO_SYSSPACE;
+		data = &fs_args.efs_args;
+		data_len = sizeof(fs_args.efs_args);
 	} else if (strcmp(mtype, MOUNT_CD9660) == 0) {
 		/* Preserve the pre-uid/gid/mask ABI, including mount(2)'s
 		 * historical zero-length convention.  Pass its native size
@@ -1078,6 +1097,15 @@ netbsd32___mount50(struct lwp *l, const struct netbsd32___mount50_args *uap,
 			error = copyout(&fs_args32.ufs_args, udata, 
 			    sizeof(fs_args32.ufs_args));
 			*retval = sizeof(fs_args32.ufs_args);
+		} else if (strcmp(mtype, MOUNT_EFS) == 0) {
+			if (data_len != sizeof(fs_args.efs_args))
+				return EINVAL;
+			NETBSD32PTR32(fs_args32.efs_args.fspec,
+			    fs_args.efs_args.fspec);
+			fs_args32.efs_args.version = fs_args.efs_args.version;
+			error = copyout(&fs_args32.efs_args, udata,
+			    sizeof(fs_args32.efs_args));
+			*retval = sizeof(fs_args32.efs_args);
 		} else if (strcmp(mtype, MOUNT_CD9660) == 0) {
 			if (data_len != 0 && data_len != iso_args_len)
 				return EINVAL;
