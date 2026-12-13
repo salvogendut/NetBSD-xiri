@@ -1077,6 +1077,12 @@ struct netbsd32_iso_args {
 	mode_t	dmask;
 };
 
+/* from <fs/efs/efs_mount.h> */
+struct netbsd32_efs_args {
+	netbsd32_charp	fspec;
+	int		version;
+};
+
 /* from <ufs/ufs/ufs_mount.h> */
 struct netbsd32_ufs_args {
 	netbsd32_charp		fspec;
