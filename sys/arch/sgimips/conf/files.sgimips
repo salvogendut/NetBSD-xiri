@@ -57,6 +57,10 @@ include "dev/i2o/files.i2o"
 include "dev/pci/files.pci"
 file	arch/sgimips/pci/pci_machdep.c	pci
 
+device	iec: arp, ether, ifnet, mii
+attach	iec at pci
+file	arch/sgimips/dev/if_iec.c	iec
+
 include "dev/eisa/files.eisa"
 file	arch/sgimips/eisa/eisa_machdep.c	eisa
 

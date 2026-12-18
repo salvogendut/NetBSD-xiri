@@ -7,5 +7,9 @@ options MODULAR
 options SYSVMSG,SYSVSEM
 options INET,INET6
 iocrtc0 at mainbus0 addr 0x1f6a0000
+iec0 at pci0 dev 2 function 0
+icsphy* at mii? phy ?
+ukphy* at mii? phy ?
+pseudo-device bpfilter
 pseudo-device loop
 pseudo-device ksyms
