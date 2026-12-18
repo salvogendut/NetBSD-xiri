@@ -1,10 +1,58 @@
-IP30 HQ4 host-to-board upload diagnostic
-=========================================
+IP30 HQ4 host-to-board uploads
+==============================
 
-XIRI_IP30_HQ4_DMA is an opt-in single-user kernel for an emulated
-R10000 Octane.  Use a disposable read-only root and serial console.
-The regular XIRI_IP30_DESKTOP kernel continues to use hq4fb.  Keep the
-physical handoff and its pinned kernel separate.
+Desktop
+-------
+
+XIRI_IP30_DESKTOP enables IMPACT_DMA on the emulated R10000 Octane.
+The PROM still sets the display timing.  The driver sets up the board
+and clears it with programmed I/O.  wscons and Xorg still share only
+the 1280 by 1024, 32-bit RGB shadow.  The hq4fb worker is the sole
+command producer once the console is attached.
+
+Every pass compares 32-pixel spans with the last submitted image, then
+sleeps for max(1, hz / 10) ticks.  Each group of 16 rows has a separate
+bounding rectangle.  With at least four changed spans and at least
+half the spans in the rectangle dirty, take one snapshot.  Emit one
+fill for a uniform rectangle.  Otherwise convert XRGB to ABGR and
+upload the rectangle.  A change racing the snapshot will be detected
+on the next pass.  Small or widely separated updates use individual
+span fills or PIO pixel pairs.
+
+Each board owns one 80 KiB staging band and a 4 KiB page list.  XIO
+pool 0 addresses HEART memory using the default sgimips DMA tag.  The
+granule is 4096 bytes even on kernels with larger pages.  A single
+32-bit-addressable segment holds the table followed by 20 source
+pages.  The CPU never modifies the table once published.  Synchronize
+each band for output, wait for the command FIFO, host and raster
+interfaces to finish, then reclaim the source with POSTWRITE.
+
+If allocation or mapping fails, unwind the allocation and run the
+span path.  A timeout after issuing commands is different.  Stop the
+worker and leave the pool wired since a device may still read it.
+Use the serial console to shut down.  Keep the physical handoff and
+its pinned kernel separate.
+
+Use vmstat -ev | grep '^hq4fb0 ' to see changed spans, individual
+PIO spans, solid fills, DMA uploads and payload bytes.  FIFO and DMA
+stalls count failed status polls followed by a 10 us delay.  One
+successful fill, PIO span or DMA upload needs one FIFO readiness
+check.  For a PIO-only control, build a configuration containing
+
+    include "arch/sgimips/conf/XIRI_IP30_DESKTOP"
+    no options IMPACT_DMA
+
+In the Xiri checkout, use lab/ip30-impact/check.py --xorg --uploads dma
+--check-frame with the desktop kernel.  Substitute --uploads pio for
+the control and --uploads legacy for a kernel predating the counters.
+The independent diagnostic below shares the mapping port and transfer
+commands with hq4fb.  It owns the board exclusively.
+
+Single-user diagnostic
+----------------------
+
+XIRI_IP30_HQ4_DMA is an opt-in kernel for an emulated R10000 Octane.
+Use a disposable read-only root and serial console.
 
 For the first HQ4 found during autoconfiguration, the diagnostic uses
 the existing PIO helper to set a 1280 by 1024 blue background (#21354b).

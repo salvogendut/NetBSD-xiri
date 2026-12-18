@@ -35,10 +35,18 @@ hq4_cmd(bus_space_tag_t st, bus_space_handle_t h, unsigned reg, uint32_t value,
 bool
 hq4_fifo_empty(bus_space_tag_t st, bus_space_handle_t h)
 {
+	return hq4_wait(st, h, IMPACTSR_FIFOSTATUS, IMPACTSR_FIFO_MASK, NULL);
+}
+
+bool
+hq4_wait(bus_space_tag_t st, bus_space_handle_t h, bus_size_t reg,
+    uint32_t mask, uint64_t *stalls)
+{
 	for (unsigned i = 0; i < 10000; i++) {
-		if ((bus_space_read_4(st, h, IMPACTSR_FIFOSTATUS) &
-		    IMPACTSR_FIFO_MASK) == 0)
+		if ((bus_space_read_4(st, h, reg) & mask) == 0)
 			return true;
+		if (stalls != NULL)
+			(*stalls)++;
 		delay(10);
 	}
 	return false;

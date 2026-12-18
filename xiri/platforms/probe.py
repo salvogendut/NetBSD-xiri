@@ -251,6 +251,13 @@ cpus = 1
                 if lab.command(result['commands'][-1], 30) != 0:
                     raise RuntimeError('native shell commands failed')
             else:
+                # With wsdisplay multicons, /dev/console can poll the UART.
+                # Exercise the actual tty before requiring RX/TX interrupts.
+                if re.search(r'wsdisplay0 at hq4fb\d+.*: console', lab.serial_text()):
+                    command = 'exec </dev/ttyC0 >/dev/ttyC0 2>&1'
+                    result['commands'].append(command)
+                    lab.send(command)
+                    lab.wait(r'\n# ', 30)
                 prompt = 'xiri-octane# '
                 lab.send("export PS1='" + prompt + "'")
                 lab.wait(re.escape(prompt), 30)

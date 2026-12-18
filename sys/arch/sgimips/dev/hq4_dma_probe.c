@@ -6,11 +6,9 @@
 #include <sys/bus.h>
 #include <sys/systm.h>
 
-#include <sgimips/gio/impactreg.h>
 #include "hq4_pio.h"
+#include "hq4_dma.h"
 
-#define	HQ4_MAPPING	0x130400
-#define	HQ4_PAGE	4096
 #define	PROBE_X		117
 #define	PROBE_Y		203
 #define	PROBE_W		413
@@ -33,69 +31,13 @@ CTASSERT(PROBE_X + PROBE_W <= HQ4_WIDTH && PROBE_Y + PROBE_H <= HQ4_HEIGHT);
 
 bool ip30gfx_dma(bus_space_tag_t, bus_addr_t);
 
-static void
-hq4_host(bus_space_tag_t st, bus_space_handle_t h, unsigned cmd, uint32_t v)
-{
-	bus_space_write_8(st, h, IMPACTSR_CFIFO,
-	    (uint64_t)((cmd << 8) | 4) << 32 | v);
-}
-
-static bool
-hq4_upload(bus_space_tag_t st, bus_space_handle_t h, bus_addr_t table)
-{
-	const uint32_t extent = IMPACTSR_YXCOORDS(PROBE_W, PROBE_H);
-
-	if (!hq4_fifo_empty(st, h))
-		return false;
-	hq4_setup(st, h);
-	hq4_rectangle(st, h, 0, 0, HQ4_WIDTH, HQ4_HEIGHT, 0x21354b);
-	if (!hq4_fifo_empty(st, h))
-		return false;
-
-	/* Pool 0: a 64-bit list address, 32-bit page count and HEART ID. */
-	bus_space_write_4(st, h, HQ4_MAPPING, 0x00482008);
-	bus_space_write_8(st, h, HQ4_MAPPING, table);
-	bus_space_write_8(st, h, HQ4_MAPPING,
-	    0x0048300400000000ULL | PROBE_PAGECOUNT);
-	bus_space_write_8(st, h, HQ4_MAPPING, 0x00484b0400080000ULL);
-	bus_space_barrier(st, h, HQ4_MAPPING, 8, BUS_SPACE_BARRIER_WRITE);
-
-	hq4_cmd(st, h, IMPACTSR_CMD_FILLMODE, 5U << 22, false);
-	hq4_host(st, h, IMPACT_HQ_FORMATTER, 0x600);
-	hq4_host(st, h, IMPACT_HQ_REIF_SCANWIDTH, PROBE_W * 4);
-	hq4_host(st, h, IMPACT_HQ_REIF_DMACTRL, 0xc);
-	hq4_cmd(st, h, IMPACTSR_CMD_XFRMODE, 0x80, false);
-	hq4_cmd(st, h, IMPACTSR_CMD_XFRSIZE, extent, false);
-	hq4_cmd(st, h, IMPACTSR_CMD_XFRCOUNTERS, extent, false);
-	hq4_cmd(st, h, IMPACTSR_CMD_BLOCKXYSTARTI,
-	    IMPACTSR_XYCOORDS(PROBE_X, PROBE_Y), false);
-	hq4_cmd(st, h, IMPACTSR_CMD_BLOCKXYENDI,
-	    IMPACTSR_XYCOORDS(PROBE_X + PROBE_W - 1, PROBE_Y + PROBE_H - 1),
-	    false);
-	hq4_cmd(st, h, IMPACTSR_CMD_IR_ALIAS, 0x18, true);
-	hq4_cmd(st, h, IMPACTSR_CMD_XFRCONTROL, 1, false);
-	hq4_host(st, h, IMPACT_HQ_DMA_PAGELIST, 0x80000000);
-	hq4_host(st, h, IMPACT_HQ_DMA_STRIDE, PROBE_STRIDE * 4);
-	hq4_host(st, h, IMPACT_HQ_DMA_ROWOFF, 0);
-	hq4_host(st, h, IMPACT_HQ_DMA_ROWSTART, PROBE_START);
-	hq4_host(st, h, IMPACT_HQ_DMA_LINES, PROBE_H);
-	hq4_host(st, h, IMPACT_HQ_DMA_LINEBYTES, PROBE_W * 4);
-	hq4_host(st, h, IMPACT_HQ_DMA_START, 0xb1);
-	bus_space_barrier(st, h, IMPACTSR_CFIFO, 8, BUS_SPACE_BARRIER_WRITE);
-	for (unsigned i = 0; i < 10000; i++) {
-		if ((bus_space_read_4(st, h, IMPACTSR_DMABUSY) &
-		    IMPACT_HQ_BUSY_UPLOAD) == 0) {
-			hq4_cmd(st, h, IMPACTSR_CMD_XFRCONTROL, 0, false);
-			return hq4_fifo_empty(st, h);
-		}
-		delay(10);
-	}
-	return false;
-}
-
 bool
 ip30gfx_dma(bus_space_tag_t st, bus_addr_t base)
 {
+	const struct hq4_transfer rect = {
+		.x = PROBE_X, .y = PROBE_Y, .width = PROBE_W, .height = PROBE_H,
+		.stride = PROBE_STRIDE * 4, .start = PROBE_START,
+	};
 	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
 	bus_dmamap_t map;
 	bus_space_handle_t h;
@@ -106,7 +48,7 @@ ip30gfx_dma(bus_space_tag_t st, bus_addr_t base)
 	if (used)
 		return false;
 	used = true;
-	if (bus_space_map(st, base, HQ4_MAPPING + 8, 0, &h) != 0)
+	if (bus_space_map(st, base, HQ4_REG_SIZE, 0, &h) != 0)
 		return false;
 	if (bus_dmamap_create(tag, sizeof(upload), 1, sizeof(upload), 0,
 	    BUS_DMA_NOWAIT, &map) != 0)
@@ -139,11 +81,19 @@ ip30gfx_dma(bus_space_tag_t st, bus_addr_t base)
 			    r | (g << 8) | (b << 16);
 		}
 	}
+	if (!hq4_fifo_empty(st, h))
+		goto unload;
+	hq4_setup(st, h);
+	hq4_rectangle(st, h, 0, 0, HQ4_WIDTH, HQ4_HEIGHT, 0x21354b);
+	if (!hq4_fifo_empty(st, h))
+		goto unload;
 	bus_dmamap_sync(tag, map, 0, sizeof(upload), BUS_DMASYNC_PREWRITE);
-	ok = hq4_upload(st, h, addr);
-	if (!ok) {
-		/* Leave the single test buffer mapped in case DMA is pending. */
-		goto unmap;
+	if (hq4_dma_pool(st, base, addr, PROBE_PAGECOUNT)) {
+		ok = hq4_dma_upload(st, h, &rect, NULL) && hq4_fifo_empty(st, h);
+		if (!ok) {
+			/* Retain the single buffer if DMA may be pending. */
+			goto unmap;
+		}
 	}
 	bus_dmamap_sync(tag, map, 0, sizeof(upload), BUS_DMASYNC_POSTWRITE);
 unload:
@@ -151,6 +101,6 @@ unload:
 destroy:
 	bus_dmamap_destroy(tag, map);
 unmap:
-	bus_space_unmap(st, h, HQ4_MAPPING + 8);
+	bus_space_unmap(st, h, HQ4_REG_SIZE);
 	return ok;
 }

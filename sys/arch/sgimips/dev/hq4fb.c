@@ -19,8 +19,10 @@
 #include "opt_impact.h"
 
 #include <sys/param.h>
+#include <sys/bitops.h>
 #include <sys/bus.h>
 #include <sys/device.h>
+#include <sys/evcnt.h>
 #include <sys/kernel.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
@@ -29,6 +31,9 @@
 #include <dev/wsfb/genfbvar.h>
 
 #include "hq4_pio.h"
+#ifdef IMPACT_DMA
+#include "hq4_dma.h"
+#endif
 #include <sgimips/gio/impactreg.h>
 
 #ifdef IMPACT_FRAME
@@ -37,6 +42,12 @@
 
 #define FB_BYTES (HQ4_WIDTH * HQ4_HEIGHT * sizeof(uint32_t))
 #define SPAN 32
+#define BAND 16
+#define ROW_BYTES (HQ4_WIDTH * sizeof(uint32_t))
+#define SPAN_BYTES (SPAN * sizeof(uint32_t))
+
+CTASSERT(HQ4_WIDTH % SPAN == 0 && HQ4_WIDTH / SPAN <= 64);
+CTASSERT(HQ4_HEIGHT % BAND == 0);
 
 struct hq4fb_softc {
 	struct genfb_softc gen;
@@ -44,6 +55,12 @@ struct hq4fb_softc {
 	bus_space_handle_t h;
 	uint32_t *pixels;
 	uint32_t *previous;
+#ifdef IMPACT_DMA
+	bus_addr_t base;
+	bus_dmamap_t map;
+	uint32_t *upload;
+#endif
+	struct evcnt spans, fills, pio, dma, bytes, fifo_stalls, dma_stalls;
 	bool initialized;
 };
 
@@ -60,6 +77,22 @@ hq4_colour(uint32_t pixel)
 	return ((pixel & 0xff) << 16) | (pixel & 0xff00) | ((pixel >> 16) & 0xff);
 }
 
+static bool
+hq4fb_ready(struct hq4fb_softc *sc)
+{
+	return hq4_wait(sc->st, sc->h, IMPACTSR_FIFOSTATUS, IMPACTSR_FIFO_MASK,
+	    &sc->fifo_stalls.ev_count);
+}
+
+static void
+hq4fb_fill(struct hq4fb_softc *sc, unsigned x, unsigned y, unsigned w,
+    unsigned height, uint32_t pixel)
+{
+	hq4_cmd(sc->st, sc->h, IMPACTSR_CMD_FILLMODE, 0, false);
+	hq4_rectangle(sc->st, sc->h, x, y, w, height, pixel & 0xffffff);
+	sc->fills.ev_count++;
+}
+
 /* A block of 32 pixels plus its setup fits below the 0x47 high-water mark. */
 static void
 hq4fb_span(struct hq4fb_softc *sc, unsigned x, unsigned y, const uint32_t *p)
@@ -68,8 +101,7 @@ hq4fb_span(struct hq4fb_softc *sc, unsigned x, unsigned y, const uint32_t *p)
 	bus_space_handle_t h = sc->h;
 
 	if (memcmp(p, p + 1, (SPAN - 1) * sizeof(*p)) == 0) {
-		hq4_cmd(st, h, IMPACTSR_CMD_FILLMODE, 0, false);
-		hq4_rectangle(st, h, x, y, SPAN, 1, p[0] & 0xffffff);
+		hq4fb_fill(sc, x, y, SPAN, 1, p[0]);
 		return;
 	}
 	hq4_cmd(st, h, IMPACTSR_CMD_FILLMODE, 3U << 22, false);
@@ -82,33 +114,201 @@ hq4fb_span(struct hq4fb_softc *sc, unsigned x, unsigned y, const uint32_t *p)
 		hq4_cmd(st, h, IMPACTSR_CMD_CHAR_H, hq4_colour(p[i]), false);
 		hq4_cmd(st, h, IMPACTSR_CMD_CHAR_L, hq4_colour(p[i + 1]), true);
 	}
+	sc->pio.ev_count++;
+}
+
+#ifdef IMPACT_DMA
+#define BAND_BYTES (BAND * ROW_BYTES)
+#define UPLOAD_SIZE (HQ4_PAGE + BAND_BYTES)
+CTASSERT(BAND_BYTES % HQ4_PAGE == 0);
+CTASSERT(BAND_BYTES / HQ4_PAGE * sizeof(uint32_t) <= HQ4_PAGE);
+
+/*
+ * One private, permanently mapped band per board. XIO addresses HEART
+ * memory directly. Do not use the PCI Bridge's translated DMA tag or
+ * expose the pool and its page table through the wsdisplay mapping.
+ */
+static bool
+hq4fb_dma_init(struct hq4fb_softc *sc)
+{
+	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
+	bus_dma_segment_t seg;
+	bus_dmamap_t map;
+	bus_addr_t addr;
+	void *va;
+	uint32_t *table;
+	int n;
+
+	if (bus_dmamem_alloc(tag, UPLOAD_SIZE, MAX(PAGE_SIZE, HQ4_PAGE), 0,
+	    &seg, 1, &n, BUS_DMA_NOWAIT))
+		return false;
+	if (bus_dmamem_map(tag, &seg, n, UPLOAD_SIZE, &va, BUS_DMA_NOWAIT))
+		goto free;
+	if (bus_dmamap_create(tag, UPLOAD_SIZE, 1, UPLOAD_SIZE, 0,
+	    BUS_DMA_NOWAIT, &map))
+		goto unmap;
+	if (bus_dmamap_load(tag, map, va, UPLOAD_SIZE, NULL,
+	    BUS_DMA_NOWAIT | BUS_DMA_WRITE))
+		goto destroy;
+	addr = map->dm_segs[0].ds_addr;
+	if (map->dm_nsegs != 1 || (addr & (HQ4_PAGE - 1)) ||
+	    addr > UINT32_MAX - UPLOAD_SIZE)
+		goto unload;
+
+	table = va;
+	for (unsigned i = 0; i < BAND_BYTES / HQ4_PAGE; i++)
+		table[i] = addr / HQ4_PAGE + 1 + i;
+	bus_dmamap_sync(tag, map, 0, HQ4_PAGE, BUS_DMASYNC_PREWRITE);
+	if (!hq4_dma_pool(sc->st, sc->base, addr, BAND_BYTES / HQ4_PAGE)) {
+		bus_dmamap_sync(tag, map, 0, HQ4_PAGE, BUS_DMASYNC_POSTWRITE);
+		goto unload;
+	}
+	sc->map = map;
+	sc->upload = (uint32_t *)((uint8_t *)va + HQ4_PAGE);
+	return true;
+
+unload:
+	bus_dmamap_unload(tag, map);
+destroy:
+	bus_dmamap_destroy(tag, map);
+unmap:
+	bus_dmamem_unmap(tag, va, UPLOAD_SIZE);
+free:
+	bus_dmamem_free(tag, &seg, n);
+	return false;
+}
+
+static bool
+hq4fb_upload(struct hq4fb_softc *sc, unsigned x, unsigned y, unsigned w,
+    unsigned height)
+{
+	const struct hq4_transfer rect = {
+		.x = x, .y = y, .width = w, .height = height,
+		.stride = w * sizeof(uint32_t), .start = 0,
+	};
+	const size_t bytes = rect.stride * height;
+	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
+	const unsigned off = y * HQ4_WIDTH + x;
+	uint32_t *first = sc->previous + off;
+	bool solid = true;
+
+	/*
+	 * Only this worker accesses previous. Use the same snapshot both
+	 * for the device and for the next comparison, even if X or wscons
+	 * writes the mapped pixels while the transfer is in progress.
+	 */
+	for (unsigned r = 0; r < height; r++) {
+		uint32_t *row = first + r * HQ4_WIDTH;
+		memcpy(row, sc->pixels + off + r * HQ4_WIDTH, rect.stride);
+		if (solid)
+			solid = r == 0 ?
+			    memcmp(row, row + 1, rect.stride - sizeof(*row)) == 0 :
+			    memcmp(row, first, rect.stride) == 0;
+	}
+	if (!hq4fb_ready(sc))
+		return false;
+	if (solid) {
+		hq4fb_fill(sc, x, y, w, height, first[0]);
+		return true;
+	}
+
+	/* genfb stores XRGB. The host formatter takes ABGR. */
+	for (unsigned r = 0; r < height; r++) {
+		const uint32_t *row = first + r * HQ4_WIDTH;
+		for (unsigned i = 0; i < w; i++)
+			sc->upload[r * w + i] = hq4_colour(row[i]);
+	}
+	bus_dmamap_sync(tag, sc->map, HQ4_PAGE, bytes, BUS_DMASYNC_PREWRITE);
+	if (!hq4_dma_upload(sc->st, sc->h, &rect, &sc->dma_stalls.ev_count))
+		return false;
+	bus_dmamap_sync(tag, sc->map, HQ4_PAGE, bytes, BUS_DMASYNC_POSTWRITE);
+	sc->dma.ev_count++;
+	sc->bytes.ev_count += bytes;
+	return true;
+}
+#endif
+
+static bool
+hq4fb_band(struct hq4fb_softc *sc, unsigned y)
+{
+	uint64_t dirty[BAND] = { 0 };
+	unsigned count = 0;
+
+	for (unsigned r = 0; r < BAND; r++) {
+		unsigned off = (y + r) * HQ4_WIDTH;
+		const uint32_t *p = sc->pixels + off, *prev = sc->previous + off;
+		if (memcmp(p, prev, ROW_BYTES) == 0)
+			continue;
+		for (unsigned x = 0; x < HQ4_WIDTH; x += SPAN) {
+			if (memcmp(p + x, prev + x, SPAN_BYTES) != 0) {
+				dirty[r] |= __BIT(x / SPAN);
+				count++;
+			}
+		}
+	}
+	if (count == 0)
+		return true;
+	sc->spans.ev_count += count;
+#ifdef IMPACT_DMA
+	if (sc->upload != NULL && count >= 4) {
+		unsigned top = 0, end = BAND;
+		uint64_t columns = 0;
+		while (!dirty[top])
+			top++;
+		while (!dirty[end - 1])
+			end--;
+		for (unsigned r = top; r < end; r++)
+			columns |= dirty[r];
+		unsigned left = ffs64(columns) - 1;
+		unsigned wide = fls64(columns) - left;
+		/* Avoid copying a wide clean gap between distant changes. */
+		if (count * 2 >= wide * (end - top))
+			return hq4fb_upload(sc, SPAN * left, y + top,
+			    SPAN * wide, end - top);
+	}
+#endif
+	for (unsigned r = 0; r < BAND; r++) {
+		for (uint64_t bits = dirty[r]; bits; bits &= bits - 1) {
+			unsigned x = (ffs64(bits) - 1) * SPAN;
+			unsigned off = (y + r) * HQ4_WIDTH + x;
+			if (!hq4fb_ready(sc))
+				return false;
+			memcpy(sc->previous + off, sc->pixels + off, SPAN_BYTES);
+			hq4fb_span(sc, x, y + r, sc->previous + off);
+		}
+	}
+	return true;
 }
 
 static void
 hq4fb_update(void *arg)
 {
 	struct hq4fb_softc *sc = arg;
-	uint32_t pixels[SPAN];
+	const char *group = device_xname(sc->gen.sc_dev);
 
-	CTASSERT(HQ4_WIDTH % SPAN == 0);
+#define COUNT(field, name) \
+	evcnt_attach_dynamic(&sc->field, EVCNT_TYPE_MISC, NULL, group, name)
+	COUNT(spans, "changed spans");
+	COUNT(pio, "PIO spans");
+	COUNT(fills, "fills");
+	COUNT(dma, "DMA uploads");
+	COUNT(bytes, "DMA bytes");
+	COUNT(fifo_stalls, "FIFO stalls");
+	COUNT(dma_stalls, "DMA stalls");
+#undef COUNT
+#ifdef IMPACT_DMA
+	if (hq4fb_dma_init(sc))
+		aprint_normal_dev(sc->gen.sc_dev, "HQ4 DMA uploads enabled\n");
+	else
+		aprint_normal_dev(sc->gen.sc_dev, "DMA unavailable, using PIO\n");
+#endif
 	for (;;) {
-		for (unsigned y = 0; y < HQ4_HEIGHT; y++) {
-			unsigned row = y * HQ4_WIDTH;
-			if (memcmp(sc->pixels + row, sc->previous + row,
-			    HQ4_WIDTH * sizeof(*pixels)) == 0)
-				continue;
-			for (unsigned x = 0; x < HQ4_WIDTH; x += SPAN) {
-				unsigned off = row + x;
-				memcpy(pixels, sc->pixels + off, sizeof(pixels));
-				if (memcmp(pixels, sc->previous + off, sizeof(pixels)) == 0)
-					continue;
-				if (!hq4_fifo_empty(sc->st, sc->h)) {
-					aprint_error_dev(sc->gen.sc_dev, "HQ4 FIFO timeout\n");
-					kthread_exit(ETIMEDOUT);
-				}
-				hq4fb_span(sc, x, y, pixels);
-				/* A concurrent console write remains dirty for next pass. */
-				memcpy(sc->previous + off, pixels, sizeof(pixels));
+		for (unsigned y = 0; y < HQ4_HEIGHT; y += BAND) {
+			if (!hq4fb_band(sc, y)) {
+				/* Never reuse a possibly active DMA buffer. */
+				aprint_error_dev(sc->gen.sc_dev,
+				    "HQ4 upload timeout, display updates stopped\n");
+				kthread_exit(ETIMEDOUT);
 			}
 		}
 		kpause("hq4fb", false, MAX(1, hz / 10), NULL);
@@ -281,6 +481,9 @@ hq4fb_attach(device_t parent, device_t self, void *aux)
 
 	sc->gen.sc_dev = self;
 	sc->st = ha->st;
+#ifdef IMPACT_DMA
+	sc->base = ha->base;
+#endif
 	aprint_normal(": IMPACT HQ4, %ux%u RGB shadow framebuffer\n",
 	    HQ4_WIDTH, HQ4_HEIGHT);
 	if (bus_space_map(sc->st, ha->base, HQ4_REG_SIZE, 0, &sc->h) != 0) {
