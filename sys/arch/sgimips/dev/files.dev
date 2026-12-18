@@ -91,6 +91,7 @@ attach hq4fb at ip30hq4bus
 file arch/sgimips/dev/hq4fb.c hq4fb needs-flag
 file arch/sgimips/dev/hq4_pio.c hq4fb | ip30_hq4_fill | ip30_hq4_dma
 file arch/sgimips/dev/hq4_fill.c ip30_hq4_fill
+file arch/sgimips/dev/hq4_dma.c ip30_hq4_dma | (hq4fb & impact_dma)
 file arch/sgimips/dev/hq4_dma_probe.c ip30_hq4_dma
 device iockbc: pckbport
 attach iockbc at mainbus
