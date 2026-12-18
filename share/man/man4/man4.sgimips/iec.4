@@ -1,0 +1,46 @@
+.\"	$NetBSD$
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\" Copyright (c) 2026 The Xiri contributors
+.Dd December 18, 2026
+.Dt IEC 4 sgimips
+.Os
+.Sh NAME
+.Nm iec
+.Nd SGI Octane onboard IOC3 Ethernet driver
+.Sh SYNOPSIS
+.Cd "iec0 at pci0 dev 2 function 0"
+.Cd "icsphy* at mii? phy ?"
+.Cd "ukphy* at mii? phy ?"
+.Sh DESCRIPTION
+The
+.Nm
+driver supports the onboard 10/100 Mb/s Ethernet interface of the
+SGI Octane (IP30).
+It obtains the Ethernet address from the ARCS
+.Va eaddr
+environment variable and uses the media selection facilities of
+.Xr ifmedia 4 .
+The default is autoselection.
+.Pp
+The driver uses the native IOC3 register window set up by the PROM,
+the Bridge direct DMA window and interrupt pin 2.
+It resets only the Ethernet controller and its PHY.
+The serial ports, keyboard, mouse and clock share the IOC3.
+.Sh DIAGNOSTICS
+.Bl -diag
+.It "iec0: invalid PROM ethernet address"
+The PROM did not supply a usable unicast station address.
+.It "iec0: MAC reset timeout"
+The Ethernet controller failed to become idle during reset.
+.It "iec0: transmit timeout"
+The transmitter did not complete queued packets in time.
+.El
+.Sh SEE ALSO
+.Xr icsphy 4 ,
+.Xr ifmedia 4 ,
+.Xr mii 4 ,
+.Xr sgimips/intro 4 ,
+.Xr ifconfig 8
+.Sh CAVEATS
+Only the onboard device on a single-processor IP30 under IRIS has been tested.
+Additional IOC3 PCI cards are unsupported.

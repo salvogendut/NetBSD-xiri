@@ -33,11 +33,12 @@ graphics or an IRIX desktop.  Those remain the next O2 qualification stages.
 Octane / IP30
 -------------
 
-GENERIC64_IP3x currently supports O2; its name does not imply Octane support.
-Octane needs a separate board port: ARCS64 entry and firmware services,
-HEART memory/interrupts/timer, XIO/Crossbow and Bridge bus/DMA support,
-IOC3 serial/RTC/Ethernet/input, and PCI storage.  Start with one CPU and
-serial boot.  IMPACT/VPro graphics and SMP follow basic native operation.
+Use XIRI_IP30_DESKTOP for the single-CPU R10000 Octane in IRIS.
+GENERIC64_IP3x covers O2.  The Octane kernel uses the ARCS64 loader,
+HEART and XBridge, PCI storage, IOC3 serial and input, and HQ4 IMPACT.
+It reads the battery clock through iocrtc(4) and drives onboard Ethernet
+through iec(4).  See the December 18 entry in ip30/HANDOVER for the
+desktop checks.  VPro, SMP and physical hardware remain unqualified.
 
 ip30/arcs64-probe.c is a standalone N64 firmware diagnostic, not a kernel.
 It demonstrates ELF64 loading at 0xa800000020080000 (physical 0x20080000),
@@ -202,11 +203,11 @@ Physical handoff: read-only M4a runbook, pinned artifacts, PROM/serial
 settings and staged M1-M4a checks are in ip30/PHYSICAL-HANDOFF.  Physical
 hardware and power-loss testing remain separate.
 
-The implementation handover is ip30/HANDOVER.  Work continues on
-topic/sgimips-octane, progressing from the M1/M2a/M2b/M3a/M3b1/M3b2/M3b3/M3c1/M3d1/M3d2/M3d3/M4a/M4b/M4c/M4d checkpoints
-to physical hardware validation.  It includes the source audit, retained
-evidence, build/boot commands, milestones and regression requirements.
-Tracking issue: https://github.com/salvogendut/NetBSD-xiri/issues/1
+ip30/HANDOVER preserves the M1 through M4d checkpoints and commands for
+the native login milestone (#1).  Current development targets the xiri
+branch through pull requests.  The clock and Ethernet follow-ups are
+#17 and #18.  Physical testing is tracked separately in
+https://github.com/salvogendut/NetBSD-xiri/issues/19
 
 Reproduce the Octane diagnostic from the NetBSD checkout:
 

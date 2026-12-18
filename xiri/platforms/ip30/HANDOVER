@@ -1,6 +1,9 @@
 SGI Octane / IP30: implementation handover
 =========================================
 
+For the desktop kernel, see the 2026-12-18 update at the end.  The
+original notes below describe the earlier standalone and native probes.
+
 Prepared 2026-11-15.  Work on topic/sgimips-octane in
 https://github.com/salvogendut/NetBSD-xiri
 Tracking issue: https://github.com/salvogendut/NetBSD-xiri/issues/1
@@ -1027,3 +1030,31 @@ Physical handoff: ip30/PHYSICAL-HANDOFF and
 ip30/2026-11-16-physical-handoff.json.  The runbook pins the read-only
 M4a path, PROM/serial settings, stage kernels and stop points.  Physical
 power-loss testing remains a later checkpoint.
+
+2026-12-18  Desktop clock, serial input and Ethernet
+---------------------------------------------------
+
+Build sys/arch/sgimips/conf/XIRI_IP30_DESKTOP and the matching
+compat_irix_o32 module.  Keep the M4a read-only hardware kit pinned.
+The following changes were exercised on the emulated R10000 Octane.
+
+* iocrtc(4) accesses the DS1685 family clock on IOC3 bytebus selects 1
+  and 2.  HEART still supplies timer interrupts.  The clock test starts
+  17 minutes ahead of UTC with ntpd stopped, sets a different time and
+  checks the saved offset across a cold start without an override.
+  Keep the IRIS clock sidecar together with the private NVRAM.
+* With a serial console and wsdisplay, the screen's polling callout
+  used to consume characters meant for com(4).  It now yields while the
+  old terminal is open or opening.  Check single-user input and paced
+  multi-user login, including 9600, 1200 and 38400 baud.
+* iec(4) uses the onboard IOC3 at PCI device 2, the PROM eaddr, the
+  unswapped device window and XBridge pin 2 (HEART source 17).  Test
+  both directions with payloads large enough to wrap both rings.  The
+  desktop enables background IPv4 DHCP on iec0.  An unplugged port
+  should report no carrier and still permit local graphical login.
+
+In the Xiri checkout, lab/ip30-impact/check_io.py runs the cold starts,
+transfers, serial and graphical checks on disposable copies.  Use IRIS
+with the IP30 link-state fix (4d7666d9) for --device none@ethernet.
+See docs/results/2026-12-18-octane-io.md there for the two release
+profiles and reproduction commands.  Physical checks stay under #19.

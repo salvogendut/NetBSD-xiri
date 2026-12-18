@@ -54,6 +54,23 @@ def exact_line(text, line):
     return any(candidate == line for candidate in text.splitlines())
 
 
+def clock_observation(serial, boot_serial):
+    """Keep the original M4A filesystem clock and the IOC3 RTC distinct."""
+    stamps = re.findall(r'(?m)^IP30_UTC=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\r?$',
+                        serial)
+    if len(stamps) != 2 or stamps[1] <= stamps[0]:
+        raise RuntimeError('missing or non-advancing UTC clock')
+    if 'using filesystem time' in boot_serial:
+        source = 'filesystem'
+    elif ('iocrtc0 at mainbus0' in boot_serial and
+          'no TOD clock present' not in boot_serial and
+          'preposterous TOD clock time' not in boot_serial):
+        source = 'iocrtc0'
+    else:
+        source = 'unknown'
+    return {'source': source, 'utc': stamps}
+
+
 def validate_logged_output(serial, boot_serial, first):
     if 'uid=0(root)' not in serial or '\nroot\n' not in serial:
         raise RuntimeError('serial login did not identify root')
@@ -281,6 +298,9 @@ tftp_dir = {json.dumps(str(self.image.parent))}
         return (
             'id; whoami',
             'uname -a',
+            'date -u +IP30_UTC=%Y-%m-%dT%H:%M:%SZ',
+            'sleep 2',
+            'date -u +IP30_UTC=%Y-%m-%dT%H:%M:%SZ',
             '/sbin/mount',
             'tty',
             'stty -a',
@@ -322,6 +342,7 @@ tftp_dir = {json.dumps(str(self.image.parent))}
                 'clean_shutdown': True,
                 'serial_sha256': sha256(boot_dir / 'serial.log'),
                 'commands': records,
+                'clock': clock_observation(serial, first),
                 'identity': 'root',
                 'tty': '/dev/ttyC0',
                 'file_sha256': digest,
@@ -370,6 +391,7 @@ tftp_dir = {json.dumps(str(self.image.parent))}
                 'clean_shutdown': True,
                 'serial_sha256': sha256(boot_dir / 'serial.log'),
                 'commands': records,
+                'clock': clock_observation(serial, first),
                 'shutdown_output': shutdown,
             }
         finally:

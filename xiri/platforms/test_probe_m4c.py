@@ -36,6 +36,20 @@ M4C_SYNC_OK
 
 
 class LoginValidationTests(unittest.TestCase):
+    def test_clock_source_and_progress(self):
+        log = ('IP30_UTC=2026-12-31T23:59:59Z\n'
+               'IP30_UTC=2027-01-01T00:00:01Z\n')
+        rtc = 'iocrtc0 at mainbus0 addr 0x1f6a0000\n'
+        self.assertEqual(probe.clock_observation(log, rtc)['source'], 'iocrtc0')
+        fallback = rtc + 'WARNING: using filesystem time\n'
+        self.assertEqual(probe.clock_observation(log, fallback)['source'],
+                         'filesystem')
+        self.assertEqual(probe.clock_observation(log, '')['source'], 'unknown')
+        start = log.splitlines(keepends=True)[0]
+        for bad in ('', start, start * 2, log + start):
+            with self.assertRaisesRegex(RuntimeError, 'UTC clock'):
+                probe.clock_observation(bad, rtc)
+
     def test_good_transcript_passes(self):
         probe.validate_logged_output(GOOD, BOOT, True)
 

@@ -293,6 +293,28 @@ wsdisplay_cn_isconsole(dev_t dev)
 		wsdisplay_ocn->cn_dev == dev);
 }
 
+/*
+ * Console polling bypasses the old tty's interrupt handler.  Once getty
+ * opens that tty, leave its input alone.  The mirror still carries kernel
+ * output and single-user input works again when the tty is closed.
+ */
+static bool
+wsdisplay_ocn_busy(void)
+{
+	struct tty *tp;
+	bool busy;
+
+	if (cold || wsdisplay_ocn->cn_dev == NODEV)
+		return false;
+	tp = cdev_tty(wsdisplay_ocn->cn_dev);
+	if (tp == NULL)
+		return false;
+	ttylock(tp);
+	busy = (tp->t_state & TS_ISOPEN) != 0 || tp->t_wopen != 0;
+	ttyunlock(tp);
+	return busy;
+}
+
 static void
 wsscreen_getc_poll(void *priv)
 {
@@ -301,7 +323,8 @@ wsscreen_getc_poll(void *priv)
 
 	if (wsdisplay_multicons_enable &&
 	    wsdisplay_ocn && wsdisplay_ocn->cn_getc &&
-	    WSSCREEN_HAS_EMULATOR(scr) && WSSCREEN_HAS_TTY(scr)) {
+	    WSSCREEN_HAS_EMULATOR(scr) && WSSCREEN_HAS_TTY(scr) &&
+	    !wsdisplay_ocn_busy()) {
 		struct tty *tp = scr->scr_tty;
 		do {
 			c = wsdisplay_ocn->cn_getc(wsdisplay_ocn->cn_dev);

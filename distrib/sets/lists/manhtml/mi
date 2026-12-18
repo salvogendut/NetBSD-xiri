@@ -1672,8 +1672,10 @@
 ./usr/share/man/html4/sgimips/haltwo.html	man-sys-htmlman		html
 ./usr/share/man/html4/sgimips/haud.html		man-sys-htmlman		html
 ./usr/share/man/html4/sgimips/hpc.html		man-sys-htmlman		html
+./usr/share/man/html4/sgimips/iec.html		man-sys-htmlman		html
 ./usr/share/man/html4/sgimips/imc.html		man-sys-htmlman		html
 ./usr/share/man/html4/sgimips/intro.html	man-sys-htmlman		html
+./usr/share/man/html4/sgimips/iocrtc.html	man-sys-htmlman		html
 ./usr/share/man/html4/sgimips/light.html	man-sys-htmlman		html
 ./usr/share/man/html4/sgimips/mace.html		man-sys-htmlman		html
 ./usr/share/man/html4/sgimips/mavb.html		man-sys-htmlman		html
