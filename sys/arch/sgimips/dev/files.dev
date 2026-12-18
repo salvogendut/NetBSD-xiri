@@ -48,6 +48,10 @@ device	ioc3early
 attach	ioc3early at mainbus
 file	arch/sgimips/dev/ioc3early.c		ioc3early needs-flag
 
+device	iocrtc
+attach	iocrtc at mainbus
+file	arch/sgimips/dev/iocrtc.c		iocrtc
+
 device	crmfb: wsemuldisplaydev, vcons, rasops8, rasops15, rasops16, rasops32, i2cbus, i2c_bitbang, ddc_read_edid, edid 
 attach	crmfb at mainbus
 file	arch/sgimips/dev/crmfb.c		crmfb needs-flag

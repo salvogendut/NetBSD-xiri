@@ -6,5 +6,6 @@ options IMPACT_FRAME
 options MODULAR
 options SYSVMSG,SYSVSEM
 options INET,INET6
+iocrtc0 at mainbus0 addr 0x1f6a0000
 pseudo-device loop
 pseudo-device ksyms
