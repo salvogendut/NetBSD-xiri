@@ -1,0 +1,29 @@
+.\"	$NetBSD$
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\" Copyright (c) 2026 The Xiri contributors
+.Dd December 18, 2026
+.Dt IOCRTC 4 sgimips
+.Os
+.Sh NAME
+.Nm iocrtc
+.Nd Dallas DS1685 and DS1687 real-time clock on SGI Octane
+.Sh SYNOPSIS
+.Cd "iocrtc0 at mainbus0 addr 0x1f6a0000"
+.Sh DESCRIPTION
+The
+.Nm
+driver provides the battery-backed time of day on SGI Octane (IP30).
+It selects a register at IOC3 byte bus address 0x1f6a0000 and
+accesses its value at 0x1f6c0000.
+The clock normally runs in UTC.
+.Pp
+The driver reads the century from bank 1 and preserves the selected
+register bank and the clock's binary or BCD and 12 or 24 hour modes.
+If the battery validity bit is clear, the clock is stopped, or the
+calendar is invalid, the kernel can fall back to the file system time.
+.Sh SEE ALSO
+.Xr date 1 ,
+.Xr sgimips/intro 4 ,
+.Xr todr 9
+.Sh CAVEATS
+The driver has been tested on an emulated Octane under IRIS.

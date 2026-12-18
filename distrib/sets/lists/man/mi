@@ -1860,8 +1860,10 @@
 ./usr/share/man/cat4/sgimips/haltwo.0		man-sys-catman		.cat
 ./usr/share/man/cat4/sgimips/haud.0		man-sys-catman		.cat
 ./usr/share/man/cat4/sgimips/hpc.0		man-sys-catman		.cat
+./usr/share/man/cat4/sgimips/iec.0		man-sys-catman		.cat
 ./usr/share/man/cat4/sgimips/imc.0		man-sys-catman		.cat
 ./usr/share/man/cat4/sgimips/intro.0		man-sys-catman		.cat
+./usr/share/man/cat4/sgimips/iocrtc.0		man-sys-catman		.cat
 ./usr/share/man/cat4/sgimips/light.0		man-sys-catman		.cat
 ./usr/share/man/cat4/sgimips/mace.0		man-sys-catman		.cat
 ./usr/share/man/cat4/sgimips/mavb.0		man-sys-catman		.cat
@@ -5471,8 +5473,10 @@
 ./usr/share/man/man4/sgimips/haltwo.4		man-sys-man		.man
 ./usr/share/man/man4/sgimips/haud.4		man-sys-man		.man
 ./usr/share/man/man4/sgimips/hpc.4		man-sys-man		.man
+./usr/share/man/man4/sgimips/iec.4		man-sys-man		.man
 ./usr/share/man/man4/sgimips/imc.4		man-sys-man		.man
 ./usr/share/man/man4/sgimips/intro.4		man-sys-man		.man
+./usr/share/man/man4/sgimips/iocrtc.4		man-sys-man		.man
 ./usr/share/man/man4/sgimips/light.4		man-sys-man		.man
 ./usr/share/man/man4/sgimips/mace.4		man-sys-man		.man
 ./usr/share/man/man4/sgimips/mavb.4		man-sys-man		.man
