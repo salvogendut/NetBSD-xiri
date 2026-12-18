@@ -1,0 +1,4 @@
+# Opt-in single-user test of a host-to-IMPACT upload on the Octane.
+include "arch/sgimips/conf/XIRI_IP30_HQ4"
+ident "XIRI_IP30_HQ4_DMA"
+options IP30_HQ4_DMA

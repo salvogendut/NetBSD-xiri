@@ -1,0 +1,29 @@
+IP30 HQ4 host-to-board upload diagnostic
+=========================================
+
+XIRI_IP30_HQ4_DMA is an opt-in single-user kernel for an emulated
+R10000 Octane.  Use a disposable read-only root and serial console.
+The regular XIRI_IP30_DESKTOP kernel continues to use hq4fb.  Keep the
+physical handoff and its pinned kernel separate.
+
+For the first HQ4 found during autoconfiguration, the diagnostic uses
+the existing PIO helper to set a 1280 by 1024 blue background (#21354b).
+It maps a list of 106 data pages through the XIO mapping port, with
+HEART as the target, then issues one 32-bit upload.  Pages run in reverse
+order so a device ignoring the list cannot obtain the right image by
+reading consecutive physical addresses.  The first pixel is at byte
+4084 of the first page.  A source row occupies 1792 bytes with 1652
+active bytes and 140 bytes of padding.
+
+At the single-user prompt, check the entire guest scanout.  The only
+changed region starts at (117,203) and measures 413 by 239.  For local
+coordinates x and y, the red, green and blue components are the low
+eight bits of (17+x+3*y), (43+5*x+y) and (155 XOR x XOR y).  A message
+that the transfer was submitted alone does not establish correct output.
+
+The Xiri lab command is lab/ip30-impact/check.py --dma.  It captures a
+fresh scanout before shutdown and checks the contents and the guard area.
+On 2026-12-18 both Solid IMPACT and High IMPACT at XIO port 12 passed
+on the separate 6.5.22 and 6.5.30 reference roots with IRIS 4d7666d9.
+Without a board the inventory reported zero and no draw was attempted.
+See docs/results/2026-12-18-octane-hq4-dma.md in Xiri for reproduction.
