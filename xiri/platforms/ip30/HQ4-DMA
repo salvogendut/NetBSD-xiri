@@ -7,8 +7,8 @@ Desktop
 XIRI_IP30_DESKTOP enables IMPACT_DMA on the emulated R10000 Octane.
 The PROM still sets the display timing.  The driver sets up the board
 and clears it with programmed I/O.  wscons and Xorg still share only
-the 1280 by 1024, 32-bit RGB shadow.  The hq4fb worker is the sole
-command producer once the console is attached.
+the 1280 by 1024, 32-bit RGB shadow.  The hq4fb worker and the optional
+GE11 presentation path share the board lock.  See HQ4-GL for readback.
 
 Every pass compares 32-pixel spans with the last submitted image, then
 sleeps for max(1, hz / 10) ticks.  Each group of 16 rows has a separate
@@ -19,11 +19,12 @@ upload the rectangle.  A change racing the snapshot will be detected
 on the next pass.  Small or widely separated updates use individual
 span fills or PIO pixel pairs.
 
-Each board owns one 80 KiB staging band and a 4 KiB page list.  XIO
+Each board owns a 4 KiB page list and one 80 KiB staging band.  GE11
+adds a second band for overlapping readback and conversion.  XIO
 pool 0 addresses HEART memory using the default sgimips DMA tag.  The
 granule is 4096 bytes even on kernels with larger pages.  A single
-32-bit-addressable segment holds the table followed by 20 source
-pages.  The CPU never modifies the table once published.  Synchronize
+32-bit-addressable segment holds the table followed by 20 pages per
+band.  The CPU never modifies the table once published.  Synchronize
 each band for output, wait for the command FIFO, host and raster
 interfaces to finish, then reclaim the source with POSTWRITE.
 
@@ -40,6 +41,7 @@ successful fill, PIO span or DMA upload needs one FIFO readiness
 check.  For a PIO-only control, build a configuration containing
 
     include "arch/sgimips/conf/XIRI_IP30_DESKTOP"
+    no options IP30_HQ4_RENDER
     no options IMPACT_DMA
 
 In the Xiri checkout, use lab/ip30-impact/check.py --xorg --uploads dma

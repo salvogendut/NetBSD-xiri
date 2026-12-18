@@ -1,4 +1,4 @@
-/* IP30 HQ4 host-to-board DMA, shared with the single-user diagnostic. */
+/* IP30 HQ4 host DMA, shared with the single-user diagnostic. */
 #include <sys/param.h>
 #include <sys/bus.h>
 #include <sys/systm.h>
@@ -36,20 +36,22 @@ hq4_dma_pool(bus_space_tag_t st, bus_addr_t base, bus_addr_t table,
 }
 
 /*
- * The caller has drained the FIFO and synchronized the source for DMA.
+ * The caller has drained the FIFO and synchronized the buffer for DMA.
  * The entire command stream fits below the HQ4 high-water mark. A FIFO
  * drain alone does not mean the host interface has finished with the data.
  */
-bool
-hq4_dma_upload(bus_space_tag_t st, bus_space_handle_t h,
-    const struct hq4_transfer *r, uint64_t *stalls)
+static void
+hq4_dma_begin(bus_space_tag_t st, bus_space_handle_t h,
+    const struct hq4_transfer *r, bool read)
 {
 	const uint32_t extent = IMPACTSR_YXCOORDS(r->width, r->height);
 
-	hq4_cmd(st, h, IMPACTSR_CMD_FILLMODE, 5U << 22, false);
+	hq4_cmd(st, h, IMPACTSR_CMD_FILLMODE, (read ? 4U : 5U) << 22, false);
+	if (read)
+		hq4_cmd(st, h, IMPACTSR_CMD_XFRCONTROL, 8, false);
 	hq4_host(st, h, IMPACT_HQ_FORMATTER, 0x600);
 	hq4_host(st, h, IMPACT_HQ_REIF_SCANWIDTH, r->width * 4);
-	hq4_host(st, h, IMPACT_HQ_REIF_DMACTRL, 0xc);
+	hq4_host(st, h, IMPACT_HQ_REIF_DMACTRL, read ? 0x4 : 0xc);
 	hq4_cmd(st, h, IMPACTSR_CMD_XFRMODE, 0x80, false);
 	hq4_cmd(st, h, IMPACTSR_CMD_XFRSIZE, extent, false);
 	hq4_cmd(st, h, IMPACTSR_CMD_XFRCOUNTERS, extent, false);
@@ -58,17 +60,38 @@ hq4_dma_upload(bus_space_tag_t st, bus_space_handle_t h,
 	hq4_cmd(st, h, IMPACTSR_CMD_BLOCKXYENDI,
 	    IMPACTSR_XYCOORDS(r->x + r->width - 1, r->y + r->height - 1), false);
 	hq4_cmd(st, h, IMPACTSR_CMD_IR_ALIAS, 0x18, true);
-	hq4_cmd(st, h, IMPACTSR_CMD_XFRCONTROL, 1, false);
+	if (!read)
+		hq4_cmd(st, h, IMPACTSR_CMD_XFRCONTROL, 1, false);
 	hq4_host(st, h, IMPACT_HQ_DMA_PAGELIST, 0x80000000);
 	hq4_host(st, h, IMPACT_HQ_DMA_STRIDE, r->stride);
 	hq4_host(st, h, IMPACT_HQ_DMA_ROWOFF, 0);
 	hq4_host(st, h, IMPACT_HQ_DMA_ROWSTART, r->start);
 	hq4_host(st, h, IMPACT_HQ_DMA_LINES, r->height);
 	hq4_host(st, h, IMPACT_HQ_DMA_LINEBYTES, r->width * 4);
-	hq4_host(st, h, IMPACT_HQ_DMA_START, 0xb1);
+	hq4_host(st, h, IMPACT_HQ_DMA_START, read ? 0xb9 : 0xb1);
 	bus_space_barrier(st, h, IMPACTSR_CFIFO, 8, BUS_SPACE_BARRIER_WRITE);
+}
+
+bool
+hq4_dma_finish(bus_space_tag_t st, bus_space_handle_t h, uint64_t *stalls)
+{
 	if (!hq4_wait(st, h, IMPACTSR_DMABUSY, IMPACT_HQ_BUSY_UPLOAD, stalls))
 		return false;
 	hq4_cmd(st, h, IMPACTSR_CMD_XFRCONTROL, 0, false);
 	return true;
+}
+
+bool
+hq4_dma_upload(bus_space_tag_t st, bus_space_handle_t h,
+    const struct hq4_transfer *r, uint64_t *stalls)
+{
+	hq4_dma_begin(st, h, r, false);
+	return hq4_dma_finish(st, h, stalls);
+}
+
+void
+hq4_dma_download(bus_space_tag_t st, bus_space_handle_t h,
+    const struct hq4_transfer *r)
+{
+	hq4_dma_begin(st, h, r, true);
 }

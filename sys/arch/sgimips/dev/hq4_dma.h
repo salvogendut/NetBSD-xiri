@@ -1,4 +1,4 @@
-/* XIO IMPACT host-to-board transfers. */
+/* XIO IMPACT host transfers. */
 #ifndef _IP30_HQ4_DMA_H_
 #define _IP30_HQ4_DMA_H_
 
@@ -13,5 +13,10 @@ struct hq4_transfer {
 bool hq4_dma_pool(bus_space_tag_t, bus_addr_t, bus_addr_t, unsigned);
 bool hq4_dma_upload(bus_space_tag_t, bus_space_handle_t,
     const struct hq4_transfer *, uint64_t *);
+
+/* A download returns after submission. Finish it before using the data. */
+void hq4_dma_download(bus_space_tag_t, bus_space_handle_t,
+    const struct hq4_transfer *);
+bool hq4_dma_finish(bus_space_tag_t, bus_space_handle_t, uint64_t *);
 
 #endif

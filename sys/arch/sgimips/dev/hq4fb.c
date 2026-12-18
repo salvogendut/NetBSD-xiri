@@ -17,6 +17,7 @@
 
 /* NetBSD genfb console on a PROM-initialized Octane IMPACT widget. */
 #include "opt_impact.h"
+#include "opt_ip30gfx.h"
 
 #include <sys/param.h>
 #include <sys/bitops.h>
@@ -24,13 +25,24 @@
 #include <sys/device.h>
 #include <sys/evcnt.h>
 #include <sys/kernel.h>
+#include <sys/fcntl.h>
+#include <sys/kauth.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
+#include <sys/lwp.h>
+#include <sys/mutex.h>
 #include <sys/systm.h>
 #include <uvm/uvm_extern.h>
 #include <dev/wsfb/genfbvar.h>
 
 #include "hq4_pio.h"
+#ifdef IP30_HQ4_RENDER
+#ifndef IMPACT_DMA
+#error IP30_HQ4_RENDER requires IMPACT_DMA
+#endif
+#include "hq4_gl.h"
+#include "hq4io.h"
+#endif
 #ifdef IMPACT_DMA
 #include "hq4_dma.h"
 #endif
@@ -47,7 +59,7 @@
 #define SPAN_BYTES (SPAN * sizeof(uint32_t))
 
 CTASSERT(HQ4_WIDTH % SPAN == 0 && HQ4_WIDTH / SPAN <= 64);
-CTASSERT(HQ4_HEIGHT % BAND == 0);
+CTASSERT(HQ4_HEIGHT % BAND == 0 && HQ4_HEIGHT / BAND == 64);
 
 struct hq4fb_softc {
 	struct genfb_softc gen;
@@ -61,6 +73,14 @@ struct hq4fb_softc {
 	uint32_t *upload;
 #endif
 	struct evcnt spans, fills, pio, dma, bytes, fifo_stalls, dma_stalls;
+#ifdef IP30_HQ4_RENDER
+	struct evcnt frames, triangles;
+	uint64_t changed;
+	unsigned last_x, last_y, last_w, last_h;
+	bool graphics, render, ge_ready, front_b;
+#endif
+	kmutex_t lock;
+	bool stopped;
 	bool initialized;
 };
 
@@ -119,12 +139,17 @@ hq4fb_span(struct hq4fb_softc *sc, unsigned x, unsigned y, const uint32_t *p)
 
 #ifdef IMPACT_DMA
 #define BAND_BYTES (BAND * ROW_BYTES)
-#define UPLOAD_SIZE (HQ4_PAGE + BAND_BYTES)
+#ifdef IP30_HQ4_RENDER
+#define POOL_BYTES (2 * BAND_BYTES)
+#else
+#define POOL_BYTES BAND_BYTES
+#endif
+#define UPLOAD_SIZE (HQ4_PAGE + POOL_BYTES)
 CTASSERT(BAND_BYTES % HQ4_PAGE == 0);
-CTASSERT(BAND_BYTES / HQ4_PAGE * sizeof(uint32_t) <= HQ4_PAGE);
+CTASSERT(POOL_BYTES / HQ4_PAGE * sizeof(uint32_t) <= HQ4_PAGE);
 
 /*
- * One private, permanently mapped band per board. XIO addresses HEART
+ * One private, permanently mapped DMA pool per board. XIO addresses HEART
  * memory directly. Do not use the PCI Bridge's translated DMA tag or
  * expose the pool and its page table through the wsdisplay mapping.
  */
@@ -148,7 +173,7 @@ hq4fb_dma_init(struct hq4fb_softc *sc)
 	    BUS_DMA_NOWAIT, &map))
 		goto unmap;
 	if (bus_dmamap_load(tag, map, va, UPLOAD_SIZE, NULL,
-	    BUS_DMA_NOWAIT | BUS_DMA_WRITE))
+	    BUS_DMA_NOWAIT))
 		goto destroy;
 	addr = map->dm_segs[0].ds_addr;
 	if (map->dm_nsegs != 1 || (addr & (HQ4_PAGE - 1)) ||
@@ -156,10 +181,10 @@ hq4fb_dma_init(struct hq4fb_softc *sc)
 		goto unload;
 
 	table = va;
-	for (unsigned i = 0; i < BAND_BYTES / HQ4_PAGE; i++)
+	for (unsigned i = 0; i < POOL_BYTES / HQ4_PAGE; i++)
 		table[i] = addr / HQ4_PAGE + 1 + i;
 	bus_dmamap_sync(tag, map, 0, HQ4_PAGE, BUS_DMASYNC_PREWRITE);
-	if (!hq4_dma_pool(sc->st, sc->base, addr, BAND_BYTES / HQ4_PAGE)) {
+	if (!hq4_dma_pool(sc->st, sc->base, addr, POOL_BYTES / HQ4_PAGE)) {
 		bus_dmamap_sync(tag, map, 0, HQ4_PAGE, BUS_DMASYNC_POSTWRITE);
 		goto unload;
 	}
@@ -193,7 +218,7 @@ hq4fb_upload(struct hq4fb_softc *sc, unsigned x, unsigned y, unsigned w,
 	bool solid = true;
 
 	/*
-	 * Only this worker accesses previous. Use the same snapshot both
+	 * The board lock protects previous. Use the same snapshot both
 	 * for the device and for the next comparison, even if X or wscons
 	 * writes the mapped pixels while the transfer is in progress.
 	 */
@@ -228,6 +253,203 @@ hq4fb_upload(struct hq4fb_softc *sc, unsigned x, unsigned y, unsigned w,
 }
 #endif
 
+#ifdef IP30_HQ4_RENDER
+/*
+ * Keep the two 24-bit surfaces coherent outside the active 3D window.
+ * A regular wsdisplay upload only touches the displayed page. Before
+ * rendering into the other page, copy the changed bands from previous,
+ * the actual front snapshot, never from a concurrently changing mapping.
+ */
+static bool
+hq4fb_restore(struct hq4fb_softc *sc, const struct hq4_frame *f, uint32_t page)
+{
+	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
+	struct hq4_transfer r = { .width = HQ4_WIDTH, .height = BAND,
+	    .stride = ROW_BYTES };
+	uint64_t dirty = sc->changed;
+
+	if (sc->last_x != f->x || sc->last_y != f->y ||
+	    sc->last_w != f->width || sc->last_h != f->height)
+		dirty = UINT64_MAX;
+	hq4_cmd(sc->st, sc->h, IMPACTSR_CMD_DRBPOINTERS, page, false);
+	while (dirty) {
+		unsigned band = ffs64(dirty) - 1;
+		dirty &= dirty - 1;
+		r.y = band * BAND;
+		const uint32_t *p = sc->previous + r.y * HQ4_WIDTH;
+		for (unsigned i = 0; i < BAND * HQ4_WIDTH; i++)
+			sc->upload[i] = hq4_colour(p[i]);
+		bus_dmamap_sync(tag, sc->map, HQ4_PAGE, BAND_BYTES,
+		    BUS_DMASYNC_PREWRITE);
+		if (!hq4fb_ready(sc) || !hq4_dma_upload(sc->st, sc->h, &r,
+		    &sc->dma_stalls.ev_count))
+			return false;
+		bus_dmamap_sync(tag, sc->map, HQ4_PAGE, BAND_BYTES,
+		    BUS_DMASYNC_POSTWRITE);
+	}
+	sc->changed = 0;
+	sc->last_x = f->x;
+	sc->last_y = f->y;
+	sc->last_w = f->width;
+	sc->last_h = f->height;
+	return true;
+}
+
+static inline uint64_t
+hq4fb_pair(uint64_t a)
+{
+	const uint64_t rb = 0x000000ff000000ffULL;
+
+	return ((a & rb) << 16) | (a & (rb << 8)) | ((a >> 16) & rb);
+}
+
+/* Both the X server and the next 2D comparison need the same XRGB. */
+static void
+hq4fb_pixels(struct hq4fb_softc *sc, const struct hq4_transfer *r)
+{
+	const uint32_t *p = sc->upload + r->start / sizeof(*p);
+
+	for (unsigned j = 0; j < r->height; j++) {
+		unsigned off = (r->y + j) * HQ4_WIDTH + r->x;
+		if (((off | r->width) & 1) == 0) {
+			const uint64_t *src = (const uint64_t *)p;
+			uint64_t *fb = (uint64_t *)(sc->pixels + off);
+			uint64_t *saved = (uint64_t *)(sc->previous + off);
+			unsigned i = 0;
+			for (; i + 4 <= r->width / 2; i += 4) {
+				fb[i] = saved[i] = hq4fb_pair(src[i]);
+				fb[i+1] = saved[i+1] = hq4fb_pair(src[i+1]);
+				fb[i+2] = saved[i+2] = hq4fb_pair(src[i+2]);
+				fb[i+3] = saved[i+3] = hq4fb_pair(src[i+3]);
+			}
+			for (; i < r->width / 2; i++)
+				fb[i] = saved[i] = hq4fb_pair(src[i]);
+			p += r->width;
+		} else {
+			for (unsigned i = 0; i < r->width; i++) {
+				uint32_t pixel = hq4_colour(*p++);
+				sc->pixels[off + i] = pixel;
+				sc->previous[off + i] = pixel;
+			}
+		}
+	}
+}
+
+/* Submit the next read before processing the previous one. There is
+ * only one outstanding transfer. The two bands never share a cache line.
+ */
+static bool
+hq4fb_readback(struct hq4fb_softc *sc, const struct hq4_frame *f)
+{
+	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
+	struct hq4_transfer last = { 0 };
+	struct hq4_transfer r = {
+		.x = f->x, .width = f->width, .stride = f->width * 4,
+	};
+
+	for (unsigned row = 0; row < f->height; row += BAND) {
+		r.y = f->y + row;
+		r.height = MIN(BAND, f->height - row);
+		const unsigned size = r.height * r.stride;
+		if (!hq4fb_ready(sc))
+			return false;
+		bus_dmamap_sync(tag, sc->map, HQ4_PAGE + r.start, size,
+		    BUS_DMASYNC_PREREAD);
+		hq4_dma_download(sc->st, sc->h, &r);
+		if (last.height)
+			hq4fb_pixels(sc, &last);
+		if (!hq4_dma_finish(sc->st, sc->h, &sc->dma_stalls.ev_count))
+			return false;
+		bus_dmamap_sync(tag, sc->map, HQ4_PAGE + r.start, size,
+		    BUS_DMASYNC_POSTREAD);
+		last = r;
+		r.start ^= BAND_BYTES;
+	}
+	hq4fb_pixels(sc, &last);
+	return true;
+}
+
+static int
+hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
+    const struct hq4_vertex *v)
+{
+	const uint32_t page = sc->front_b ? HQ4_GE_FRONT : HQ4_GE_BACK;
+	bus_space_tag_t st = sc->st;
+	bus_space_handle_t h = sc->h;
+
+	KASSERT(mutex_owned(&sc->lock));
+	if (!sc->graphics)
+		return EBUSY;
+	if (!sc->render || sc->stopped)
+		return ENODEV;
+	if (!sc->ge_ready) {
+		if (!hq4_ge_init(st, h, sc->base)) {
+			sc->render = false;
+			return ENODEV;
+		}
+		sc->ge_ready = true;
+	}
+	if (!hq4fb_ready(sc) || !hq4fb_restore(sc, f, page))
+		goto timeout;
+	if (!hq4_ge_draw(st, h, page, f, v))
+		goto timeout;
+
+	/* Re-establish the desktop's top-down pixel and register state. */
+	hq4_setup(st, h);
+	hq4_cmd(st, h, IMPACTSR_CMD_DRBPOINTERS, page, false);
+	if (!hq4fb_readback(sc, f) || !hq4_ge_idle(st, h))
+		goto timeout;
+	/* Switch the display pointer only after the last DMA has finished. */
+	bus_space_write_1(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_INDEX, 0);
+	bus_space_write_4(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_DIB,
+	    0x1c0c8000 | page);
+	sc->front_b = !sc->front_b;
+	sc->frames.ev_count++;
+	sc->triangles.ev_count += f->triangles;
+	return 0;
+
+timeout:
+	/* A timed-out DMA may still own the bounce buffer. */
+	sc->stopped = true;
+	aprint_error_dev(sc->gen.sc_dev, "HQ4 presentation timeout\n");
+	return EIO;
+}
+
+static int
+hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f, int flags,
+    struct lwp *l)
+{
+	struct hq4_vertex *v;
+	size_t size;
+	int error;
+
+	/*
+	 * Like Newport decoration, this is a privileged display operation.
+	 * The server can only submit bounded drawing data. Registers, DMA
+	 * addresses and the page layout belong exclusively to the driver.
+	 */
+	if (!(flags & FWRITE))
+		return EBADF;
+	error = kauth_authorize_generic(l->l_cred, KAUTH_GENERIC_ISSUSER, NULL);
+	if (error)
+		return error;
+	if (!hq4_frame_valid(f))
+		return EINVAL;
+	size = 3 * f->triangles * sizeof(*v);
+	v = kmem_alloc(size, KM_SLEEP);
+	error = copyin((const void *)(uintptr_t)f->vertices, v, size);
+	if (error == 0 && !hq4_vertices_valid(v, 3 * f->triangles))
+		error = EINVAL;
+	if (error == 0) {
+		mutex_enter(&sc->lock);
+		error = hq4fb_present(sc, f, v);
+		mutex_exit(&sc->lock);
+	}
+	kmem_free(v, size);
+	return error;
+}
+#endif
+
 static bool
 hq4fb_band(struct hq4fb_softc *sc, unsigned y)
 {
@@ -249,6 +471,9 @@ hq4fb_band(struct hq4fb_softc *sc, unsigned y)
 	if (count == 0)
 		return true;
 	sc->spans.ev_count += count;
+#ifdef IP30_HQ4_RENDER
+	sc->changed |= __BIT(y / BAND);
+#endif
 #ifdef IMPACT_DMA
 	if (sc->upload != NULL && count >= 4) {
 		unsigned top = 0, end = BAND;
@@ -295,6 +520,10 @@ hq4fb_update(void *arg)
 	COUNT(bytes, "DMA bytes");
 	COUNT(fifo_stalls, "FIFO stalls");
 	COUNT(dma_stalls, "DMA stalls");
+#ifdef IP30_HQ4_RENDER
+	COUNT(frames, "GE frames");
+	COUNT(triangles, "GE triangles");
+#endif
 #undef COUNT
 #ifdef IMPACT_DMA
 	if (hq4fb_dma_init(sc))
@@ -302,15 +531,25 @@ hq4fb_update(void *arg)
 	else
 		aprint_normal_dev(sc->gen.sc_dev, "DMA unavailable, using PIO\n");
 #endif
+#ifdef IP30_HQ4_RENDER
+	mutex_enter(&sc->lock);
+	sc->render = sc->upload != NULL;
+	mutex_exit(&sc->lock);
+#endif
 	for (;;) {
-		for (unsigned y = 0; y < HQ4_HEIGHT; y += BAND) {
+		mutex_enter(&sc->lock);
+		for (unsigned y = 0; !sc->stopped && y < HQ4_HEIGHT; y += BAND) {
 			if (!hq4fb_band(sc, y)) {
 				/* Never reuse a possibly active DMA buffer. */
 				aprint_error_dev(sc->gen.sc_dev,
 				    "HQ4 upload timeout, display updates stopped\n");
-				kthread_exit(ETIMEDOUT);
+				sc->stopped = true;
 			}
 		}
+		bool stopped = sc->stopped;
+		mutex_exit(&sc->lock);
+		if (stopped)
+			kthread_exit(ETIMEDOUT);
 		kpause("hq4fb", false, MAX(1, hz / 10), NULL);
 	}
 }
@@ -318,6 +557,17 @@ hq4fb_update(void *arg)
 static int
 hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 {
+#ifdef IP30_HQ4_RENDER
+	struct hq4fb_softc *sc = v;
+
+	if (cmd == WSDISPLAYIO_SMODE) {
+		mutex_enter(&sc->lock);
+		sc->graphics = *(int *)data == WSDISPLAYIO_MODE_DUMBFB;
+		mutex_exit(&sc->lock);
+	}
+	if (cmd == HQ4IO_PRESENT)
+		return hq4fb_draw(sc, data, flag, l);
+#endif
 	if (cmd == WSDISPLAYIO_GTYPE) {
 		*(u_int *)data = WSDISPLAY_TYPE_GENFB;
 		return 0;
@@ -456,10 +706,12 @@ hq4fb_finalize(device_t self)
 	prop_dictionary_set_uint64(props, "virtual_address", (uintptr_t)sc->pixels);
 	prop_dictionary_set_bool(props, "enable_shadowfb", false);
 	prop_dictionary_set_bool(props, "is_console", device_unit(self) == 0);
+	mutex_init(&sc->lock, MUTEX_DEFAULT, IPL_NONE);
 	genfb_init(&sc->gen);
 	if (sc->gen.sc_private == NULL || genfb_attach(&sc->gen, &ops) != 0) {
 		aprint_error_dev(self, "cannot initialize genfb\n");
-		kmem_free(sc->previous, FB_BYTES);
+		mutex_destroy(&sc->lock);
+	kmem_free(sc->previous, FB_BYTES);
 		uvm_km_free(kernel_map, (vaddr_t)sc->pixels, FB_BYTES, UVM_KMF_WIRED);
 		goto unmap;
 	}
