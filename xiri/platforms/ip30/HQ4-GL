@@ -1,0 +1,73 @@
+Octane GE11 drawing under IRIS
+==============================
+
+XIRI_IP30_HQ4_GL is a single-user diagnostic. It draws two pairs of
+overlapping triangles through the HQ4 command port. Depth testing is
+active only for the pair on the right. The Xiri lab checks the full
+1280 by 1024 scanout against triangle coverage at pixel centres. It
+also boots once with the board absent. XIRI_IP30_DESKTOP never runs
+this diagnostic.
+
+XIRI_IP30_DESKTOP enables IP30_HQ4_RENDER with IMPACT_DMA. This is
+specific to the IRIS implementation of the GE11 command protocol on
+Solid and High IMPACT. IRIS interprets these commands directly.
+Starting geometry microcode on physical hardware is out of scope.
+Use the separate physical handoff kernel for that work.
+
+Submitting a frame
+------------------
+
+The Xiri build of Xorg's wsfb module calls HQ4IO_PRESENT on the open
+display in WSDISPLAYIO_MODE_DUMBFB. Only a privileged process with a
+writable file descriptor can issue it. A regular user runs the GLX
+client. Neither the client nor the X server maps board registers or
+chooses DMA addresses. No securelevel change is needed.
+
+sys/arch/sgimips/dev/hq4io.h defines the private wire layout. A frame
+replaces a complete opaque rectangle, positioned from screen top left.
+Each of up to 8192 triangles has three vertices with normalized device
+positions and RGB values. The kernel checks the header, copies the
+bounded vertex array once and checks binary32 bit patterns without
+using the FPU. It accepts LESS or LEQUAL with depth writes and a clear
+depth of one. The caller must handle a declined submission using its
+ordinary drawing path. No other user-supplied operations are accepted.
+
+Presentation
+------------
+
+The board lock serializes geometry, host transfers and 2D updates. Two
+24-bit colour surfaces occupy pages 0x080 through 0x23f and 0x240 through
+0x3ff. Each has 64 tile rows of seven 192 by 16 pixel tiles. Starting Z
+at page zero leaves room for 18 complete tile rows. Split the drawing
+into masked strips of up to 288 scanlines. Move the colour base and
+viewport origin together, clear depth per strip and reject triangles
+wholly outside the strip. This keeps both colour surfaces intact even
+when a window crosses a strip boundary.
+
+Before drawing, restore the hidden surface from the last displayed 2D
+snapshot. Restore just the changed bands if the window did not move or
+resize. Only a complete replacement may reuse that window's contents.
+After drawing, restore the desktop raster state. Alternate two 80 KiB
+DMA bands with at most one download outstanding. While the device fills
+one band the CPU converts the previous ABGR words to XRGB and updates
+both the genfb mapping and its comparison image. Wait for the last
+transfer before changing the XMAP display base. A timeout stops the
+worker and retains the private DMA allocation. Recover via serial.
+
+Verification
+------------
+
+In Xiri use lab/ip30-impact/check.py --xorg --present --check-frame and
+add --impact-glx BUNDLE to exercise indirect GLX. The checks include an
+inherited descriptor after dropping privileges, invalid bounds and
+values, odd window sizes, moves, clipping, colour and depth readback,
+two glxgears frames and return to the decorated console. Run the normal
+xdm boot as well. A single-user test cannot detect incorrect privilege
+checks at securelevel 1. Check vmstat -ev for hq4fb0 GE frames and GE
+triangles before and after the application.
+
+The native fp-delay.c check covers the R10000 floating-point path
+exercised by the original Inventor Maze. A subnormal multiply in a
+branch delay slot must resume at the branch target. Check bit 31 of
+Cause even when a register can hold 64 bits. Falling through in the
+NetBSD powf implementation previously terminated Xorg during lighting.

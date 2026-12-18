@@ -4,6 +4,7 @@ ident "XIRI_IP30_DESKTOP"
 maxusers 8
 options IMPACT_FRAME
 options IMPACT_DMA
+options IP30_HQ4_RENDER	# GE11 protocol on the IRIS model
 options MODULAR
 options SYSVMSG,SYSVSEM
 options INET,INET6

@@ -28,6 +28,13 @@ bool ip30gfx_fill(bus_space_tag_t, bus_addr_t);
 bool ip30gfx_dma(bus_space_tag_t, bus_addr_t);
 #endif
 
+#ifdef IP30_HQ4_GL
+#if defined(IP30_HQ4_FILL) || defined(IP30_HQ4_DMA) || NHQ4FB > 0
+#error The HQ4 geometry diagnostic requires sole access to the board
+#endif
+bool ip30gfx_gl(bus_space_tag_t, bus_addr_t);
+#endif
+
 static int
 ip30gfxprobe_match(device_t parent, cfdata_t cf, void *aux)
 {
@@ -88,6 +95,12 @@ ip30gfxprobe_attach(device_t parent, device_t self, void *aux)
 				aprint_normal_dev(self, "HQ4 rectangle submitted\n");
 			else
 				aprint_error_dev(self, "HQ4 rectangle submission failed\n");
+#endif
+#ifdef IP30_HQ4_GL
+			if (ip30gfx_gl(st, base))
+				aprint_normal_dev(self, "HQ4 GL submitted\n");
+			else
+				aprint_error_dev(self, "HQ4 GL submission failed\n");
 #endif
 #ifdef IP30_HQ4_DMA
 			if (ip30gfx_dma(st, base))

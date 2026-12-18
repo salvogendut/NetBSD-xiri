@@ -2907,6 +2907,10 @@ done:
 	REG_PROLOGUE
 	REG_L	v0, TF_REG_EPC(a1)
 	REG_EPILOGUE
+#if SZREG == 8
+	/* trap() saves a uint32_t Cause. BD is bit 31, not bit 63. */
+	sll	t0, t0, 0			# sign-extend the low word
+#endif
 	bgez	t0, 1f				# Check the branch delay bit.
 /*
  * The instruction is in the branch delay slot so the branch will have to

@@ -85,14 +85,17 @@ define ip30hq4bus {}
 device ip30gfxprobe: ip30hq4bus
 attach ip30gfxprobe at mainbus
 file arch/sgimips/dev/ip30gfxprobe.c ip30gfxprobe
-defflag opt_ip30gfx.h IP30_HQ4_FILL IP30_HQ4_DMA
+defflag opt_ip30gfx.h IP30_HQ4_FILL IP30_HQ4_DMA IP30_HQ4_GL IP30_HQ4_RENDER
 device hq4fb: genfb, wsemuldisplaydev
 attach hq4fb at ip30hq4bus
 file arch/sgimips/dev/hq4fb.c hq4fb needs-flag
-file arch/sgimips/dev/hq4_pio.c hq4fb | ip30_hq4_fill | ip30_hq4_dma
+file arch/sgimips/dev/hq4_pio.c hq4fb | ip30_hq4_fill | ip30_hq4_dma | ip30_hq4_gl
 file arch/sgimips/dev/hq4_fill.c ip30_hq4_fill
 file arch/sgimips/dev/hq4_dma.c ip30_hq4_dma | (hq4fb & impact_dma)
 file arch/sgimips/dev/hq4_dma_probe.c ip30_hq4_dma
+file arch/sgimips/dev/hq4_gl.c ip30_hq4_gl | (hq4fb & ip30_hq4_render)
+file arch/sgimips/dev/hq4_render.c hq4fb & ip30_hq4_render
+file arch/sgimips/dev/hq4_gl_probe.c ip30_hq4_gl
 device iockbc: pckbport
 attach iockbc at mainbus
 file arch/sgimips/dev/iockbc.c iockbc

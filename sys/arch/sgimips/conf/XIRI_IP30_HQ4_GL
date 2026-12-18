@@ -1,0 +1,4 @@
+# Single-user test of GE11 token submission on an emulated Octane.
+include "arch/sgimips/conf/XIRI_IP30_HQ4"
+ident "XIRI_IP30_HQ4_GL"
+options IP30_HQ4_GL
