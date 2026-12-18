@@ -1058,3 +1058,30 @@ transfers, serial and graphical checks on disposable copies.  Use IRIS
 with the IP30 link-state fix (4d7666d9) for --device none@ethernet.
 See docs/results/2026-12-18-octane-io.md there for the two release
 profiles and reproduction commands.  Physical checks stay under #19.
+
+2026-12-18  HQ4 DMA on the emulated desktop
+-------------------------------------------
+
+XIRI_IP30_DESKTOP now enables IMPACT_DMA.  See HQ4-DMA for the transfer
+policy, vmstat counters and PIO control configuration.  Early setup still
+uses PIO.  IP28 keeps its existing HQ3 driver.  The separate physical
+M4a handoff has not changed.
+
+On the same IRIS 4d7666d9 build and at the same polling interval, median
+time to show a 640 by 384 mixed-colour update fell from 211 to 104 ms on
+Solid IMPACT and from 213 to 103 ms on High IMPACT.  Raising winterm in
+4Dwm took about 23 percent less time.  File Manager was nearly unchanged.
+Eight full-screen captures matched on the original, PIO-only and DMA
+kernels.  Xorg input, 8944 visible Xlib pixels, return to the console and
+scrolling passed on both desktop releases.
+
+An injected failure to set up pool 0 fell back to PIO.  Simulating a busy
+engine after submission stopped the worker after a single transfer and
+kept the serial shutdown path available.  On the desktop kernel,
+multicons can poll the UART without incrementing com0's IRQ counters.
+The single-user probe now opens ttyC0 before testing those counters and
+still checks output through /dev/console.  Both the old desktop kernel
+and the timeout test passed with this change.
+
+See docs/results/2026-12-18-octane-uploads.md in Xiri for the workload,
+samples, fault checks and launch commands.  Tracked in NetBSD-xiri #22.

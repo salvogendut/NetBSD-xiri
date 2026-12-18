@@ -37,8 +37,10 @@ Use XIRI_IP30_DESKTOP for the single-CPU R10000 Octane in IRIS.
 GENERIC64_IP3x covers O2.  The Octane kernel uses the ARCS64 loader,
 HEART and XBridge, PCI storage, IOC3 serial and input, and HQ4 IMPACT.
 It reads the battery clock through iocrtc(4) and drives onboard Ethernet
-through iec(4).  See the December 18 entry in ip30/HANDOVER for the
-desktop checks.  VPro, SMP and physical hardware remain unqualified.
+through iec(4).  See ip30/HQ4-DMA for the framebuffer upload policy,
+PIO control kernel and DMA diagnostic.  The December 18 entries in
+ip30/HANDOVER describe the desktop checks.  VPro, SMP and physical
+hardware remain unqualified.
 
 ip30/arcs64-probe.c is a standalone N64 firmware diagnostic, not a kernel.
 It demonstrates ELF64 loading at 0xa800000020080000 (physical 0x20080000),
