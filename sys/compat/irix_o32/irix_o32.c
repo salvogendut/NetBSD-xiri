@@ -487,11 +487,21 @@ irix_o32_elfmap(struct lwp *l, int fd, uint32_t headers, uint32_t count,
 	VOP_UNLOCK(vp);
 	if (error != 0)
 		goto out;
+	/*
+	 * Keep file-backed segments within 16 MiB. Performer 3.2 ships
+	 * libpf.so.9 with 2 MiB of data and just over 32 MiB of BSS.
+	 * Allow the extra space only as demand-zero RW pages. The whole
+	 * mapping remains subject to RLIMIT_AS below.
+	 */
+	const uint32_t filesz_limit = 16 * 1024 * 1024;
+	const uint32_t bss_extra = 32 * 1024 * 1024;
+
 	for (unsigned i = 0; i < __arraycount(ph); i++) {
 		const Elf32_Phdr *h = &ph[i];
 		if (h->p_type != PT_LOAD ||
 		    h->p_flags != (i == 0 ? PF_R | PF_X : PF_R | PF_W) ||
-		    h->p_memsz == 0 || h->p_memsz > 16 * 1024 * 1024 ||
+		    h->p_memsz == 0 || h->p_memsz > filesz_limit + bss_extra ||
+		    h->p_filesz > filesz_limit ||
 		    h->p_filesz > h->p_memsz ||
 		    (i == 0 && h->p_filesz != h->p_memsz) ||
 		    h->p_vaddr < 0x00400000 ||
@@ -514,7 +524,9 @@ irix_o32_elfmap(struct lwp *l, int fd, uint32_t headers, uint32_t count,
 	if (trunc_page(ph[1].p_vaddr) <
 	    round_page(ph[0].p_vaddr + ph[0].p_memsz) ||
 	    round_page(ph[1].p_vaddr + ph[1].p_memsz) - ph[0].p_vaddr >
-	    32 * 1024 * 1024 || ph[0].p_offset != 0 ||
+	    32 * 1024 * 1024 + MIN(bss_extra,
+	    trunc_page(ph[1].p_memsz - ph[1].p_filesz)) ||
+	    ph[0].p_offset != 0 ||
 	    (ph[1].p_filesz != 0 && ph[1].p_offset < ph[0].p_filesz)) {
 		error = ENOEXEC;
 		goto out;

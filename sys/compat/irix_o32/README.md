@@ -242,8 +242,16 @@ never replaces existing mappings or inspects an ELF header in the file: the call
 the load descriptions, as in the original interface.
 
 The subset requires ordered PT_LOAD headers, RX text at file offset zero
-without BSS, then RW data with optional BSS. Each segment is at most 16 MiB;
-the total virtual span is at most 32 MiB. Preferred library addresses may
+without BSS, then RW data with optional BSS. Each file-backed segment
+is at most 16 MiB. The RW mapping including zero fill can occupy up to
+48 MiB. The 32 MiB virtual span allowance increases only by whole pages
+of RW zero fill, up to 32 MiB extra. The kernel still charges the mapped
+pages against RLIMIT_AS. This admits IRIX 6.5.30 Performer 3.2, whose
+`libpf.so.9` RW segment has file size `0x201000` and memory size
+`0x2207229`. The old `elfmap-oversized` fixture (16 MiB plus one byte,
+only four bytes file-backed) now describes a valid mapping.
+
+Preferred library addresses may
 use `0x00400000..0x80000000` (the 32-bit user range), with checked segment
 ends. This admits freeware libraries such as GTK 1.2 around `0x60000000`.
 Collision relocation still searches only `0x04000000..0x40000000`; existing
