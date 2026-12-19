@@ -74,7 +74,8 @@ struct hq4fb_softc {
 #endif
 	struct evcnt spans, fills, pio, dma, bytes, fifo_stalls, dma_stalls;
 #ifdef IP30_HQ4_RENDER
-	struct evcnt frames, triangles;
+	struct evcnt frames, triangles, blended, textured;
+	bool tram;
 	uint64_t changed;
 	unsigned last_x, last_y, last_w, last_h;
 	bool graphics, render, ge_ready, front_b;
@@ -371,7 +372,8 @@ hq4fb_readback(struct hq4fb_softc *sc, const struct hq4_frame *f)
 
 static int
 hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
-    const struct hq4_vertex *v)
+    const struct hq4_vertex *v, const struct hq4_material *m,
+    const struct hq4_texture *textures, uint32_t *const *texels)
 {
 	const uint32_t page = sc->front_b ? HQ4_GE_FRONT : HQ4_GE_BACK;
 	bus_space_tag_t st = sc->st;
@@ -391,7 +393,7 @@ hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	}
 	if (!hq4fb_ready(sc) || !hq4fb_restore(sc, f, page))
 		goto timeout;
-	if (!hq4_ge_draw(st, h, page, f, v))
+	if (!hq4_ge_draw(st, h, page, f, v, m, textures, texels))
 		goto timeout;
 
 	/* Re-establish the desktop's top-down pixel and register state. */
@@ -416,11 +418,14 @@ timeout:
 }
 
 static int
-hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f, int flags,
-    struct lwp *l)
+hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
+    const struct hq4_material_frame *p, int flags, struct lwp *l)
 {
 	struct hq4_vertex *v;
-	size_t size;
+	struct hq4_material *m = NULL;
+	uint32_t *texels[HQ4_MAX_TEXTURES] = { NULL };
+	size_t size, msize = 0, bytes[HQ4_MAX_TEXTURES] = { 0 };
+	unsigned blended = 0, textured = 0;
 	int error;
 
 	/*
@@ -433,18 +438,52 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f, int flags,
 	error = kauth_authorize_generic(l->l_cred, KAUTH_GENERIC_ISSUSER, NULL);
 	if (error)
 		return error;
-	if (!hq4_frame_valid(f))
+	if (!hq4_frame_valid(f, p != NULL))
 		return EINVAL;
+	if (p) {
+		for (unsigned i = 0; i < HQ4_MAX_TEXTURES; i++) {
+			const struct hq4_texture *t = &p->textures[i];
+			if (!hq4_texture_valid(t))
+				return EINVAL;
+			if (t->texels && !sc->tram)
+				return EOPNOTSUPP;
+			bytes[i] = t->width * t->height * sizeof(uint32_t);
+		}
+	}
 	size = 3 * f->triangles * sizeof(*v);
 	v = kmem_alloc(size, KM_SLEEP);
 	error = copyin((const void *)(uintptr_t)f->vertices, v, size);
 	if (error == 0 && !hq4_vertices_valid(v, 3 * f->triangles))
 		error = EINVAL;
+	if (error == 0 && p) {
+		msize = f->triangles * sizeof(*m);
+		m = kmem_alloc(msize, KM_SLEEP);
+		error = copyin((const void *)(uintptr_t)p->materials, m, msize);
+		if (!error && !hq4_materials_valid(p, m, &blended, &textured))
+			error = EINVAL;
+		for (unsigned i = 0; !error && i < HQ4_MAX_TEXTURES; i++) {
+			if (!bytes[i])
+				continue;
+			texels[i] = kmem_alloc(bytes[i], KM_SLEEP);
+			const uintptr_t addr = p->textures[i].texels;
+			error = copyin((const void *)addr, texels[i], bytes[i]);
+		}
+	}
 	if (error == 0) {
 		mutex_enter(&sc->lock);
-		error = hq4fb_present(sc, f, v);
+		error = hq4fb_present(sc, f, v, m, p ? p->textures : NULL,
+		    texels);
+		if (!error) {
+			sc->blended.ev_count += blended;
+			sc->textured.ev_count += textured;
+		}
 		mutex_exit(&sc->lock);
 	}
+	for (unsigned i = 0; i < HQ4_MAX_TEXTURES; i++)
+		if (texels[i])
+			kmem_free(texels[i], bytes[i]);
+	if (m)
+		kmem_free(m, msize);
 	kmem_free(v, size);
 	return error;
 }
@@ -523,6 +562,8 @@ hq4fb_update(void *arg)
 #ifdef IP30_HQ4_RENDER
 	COUNT(frames, "GE frames");
 	COUNT(triangles, "GE triangles");
+	COUNT(blended, "GE blended");
+	COUNT(textured, "GE textured");
 #endif
 #undef COUNT
 #ifdef IMPACT_DMA
@@ -566,7 +607,11 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		mutex_exit(&sc->lock);
 	}
 	if (cmd == HQ4IO_PRESENT)
-		return hq4fb_draw(sc, data, flag, l);
+		return hq4fb_draw(sc, data, NULL, flag, l);
+	if (cmd == HQ4IO_MATERIALS) {
+		const struct hq4_material_frame *p = data;
+		return hq4fb_draw(sc, &p->frame, p, flag, l);
+	}
 #endif
 	if (cmd == WSDISPLAYIO_GTYPE) {
 		*(u_int *)data = WSDISPLAY_TYPE_GENFB;
@@ -747,6 +792,12 @@ hq4fb_attach(device_t parent, device_t self, void *aux)
 		bus_space_unmap(sc->st, sc->h, HQ4_REG_SIZE);
 		return;
 	}
+#ifdef IP30_HQ4_RENDER
+	/* The single-GE SI with texture option has four TRAMs on RE A.
+	 * Decline other identities, including the SI without a mezzanine. */
+	sc->tram = (bus_space_read_4(sc->st, sc->h, 0x72488) >> 24) == 0x45 &&
+	    (bus_space_read_4(sc->st, sc->h, 0x72408) >> 24) == 0x0c;
+#endif
 	/* Hand over after deferred PCI/SCSI attachment. genfb replays msgbuf. */
 	if (config_finalize_register(self, hq4fb_finalize) != 0) {
 		aprint_error_dev(self, "cannot register framebuffer handoff\n");

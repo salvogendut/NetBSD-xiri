@@ -17,7 +17,7 @@ Use the separate physical handoff kernel for that work.
 Submitting a frame
 ------------------
 
-The Xiri build of Xorg's wsfb module calls HQ4IO_PRESENT on the open
+The Xiri build of Xorg's wsfb module submits frames on the open
 display in WSDISPLAYIO_MODE_DUMBFB. Only a privileged process with a
 writable file descriptor can issue it. A regular user runs the GLX
 client. Neither the client nor the X server maps board registers or
@@ -28,9 +28,31 @@ replaces a complete opaque rectangle, positioned from screen top left.
 Each of up to 8192 triangles has three vertices with normalized device
 positions and RGB values. The kernel checks the header, copies the
 bounded vertex array once and checks binary32 bit patterns without
-using the FPU. It accepts LESS or LEQUAL with depth writes and a clear
-depth of one. The caller must handle a declined submission using its
-ordinary drawing path. No other user-supplied operations are accepted.
+using the FPU. HQ4IO_PRESENT (version 1) accepts LESS or LEQUAL with
+depth writes and a clear depth of one. Keep this path for opaque frames.
+The caller must handle a declined submission using its ordinary drawing
+path.
+
+HQ4IO_MATERIALS (version 2) adds a bounded material array to that
+header. Each triangle can select source-alpha blending with inverse
+source alpha, inhibit depth writes, and select one of two textures.
+The kernel controls the command stream, state transitions and page
+addresses. It copies and validates the data before taking the board
+lock. Both ioctls require the same privilege, mode and writable fd.
+
+The emulated High IMPACT (VERSION1 0x45, VERSION0 0x0c) has four TRAMs
+on RE A. Each image occupies at most 16 pages of 16 KiB, starting at
+page 0 or 16. The kernel accepts packed RGBA8 data, power-of-two sides
+from 2 through 256, repeat wrapping, and nearest or bilinear sampling.
+The vertex payload carries s/w, t/w and q/w. Limit the divisor to
+[2^-16, 2^16]. A board without that exact texture configuration returns
+EOPNOTSUPP for a textured submission. It can still blend untextured
+geometry.
+
+Upload once before the first depth strip. Submit groups of consecutive
+triangles with identical state in their original order, then turn off
+texture and blend and restore depth writes. Count successful submissions
+only. A triangle crossing a strip boundary counts once.
 
 Presentation
 ------------
@@ -64,7 +86,11 @@ values, odd window sizes, moves, clipping, colour and depth readback,
 two glxgears frames and return to the decorated console. Run the normal
 xdm boot as well. A single-user test cannot detect incorrect privilege
 checks at securelevel 1. Check vmstat -ev for hq4fb0 GE frames and GE
-triangles before and after the application.
+triangles before and after the application. GE blended and GE textured
+count the two subsets independently. The indirect materials check on
+High IMPACT adds four blended and six textured triangles. On Solid
+IMPACT it adds two blended and zero textured triangles. The stock
+renderer and both boards must give identical GL colour and Z readback.
 
 The native fp-delay.c check covers the R10000 floating-point path
 exercised by the original Inventor Maze. A subnormal multiply in a
