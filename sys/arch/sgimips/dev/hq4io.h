@@ -30,6 +30,38 @@ struct hq4_frame {
 	uint32_t depth;
 };
 
+/*
+ * Optional extension. The first member has the v1 layout, with version 2.
+ * Materials are in triangle order. Texture zero disables sampling; 1..2
+ * select a packed, level-zero RGBA8 image (0xRRGGBBAA, t = 0 first).
+ * Coordinates are (s/w, t/w, q/w). Filters use repeat on both axes.
+ */
+#define HQ4_MATERIAL_VERSION	2
+#define HQ4_MAX_TEXTURES	2
+#define HQ4_MAX_SIDE		256
+#define HQ4_FILTER_NEAREST	0
+#define HQ4_FILTER_LINEAR	1
+#define HQ4_SRC_ALPHA		1	/* source over, non-premultiplied */
+#define HQ4_KEEP_Z		2	/* test depth without writing */
+
+struct hq4_texture {
+	uint64_t texels;
+	uint16_t width, height;	/* powers of two in [2, HQ4_MAX_SIDE] */
+	uint32_t filter;
+};
+
+struct hq4_material {
+	uint32_t flags, texture;
+	uint32_t alpha[3], stq[3][3];
+};
+
+struct hq4_material_frame {
+	struct hq4_frame frame;
+	uint64_t materials;	/* user address of triangles materials */
+	struct hq4_texture textures[HQ4_MAX_TEXTURES];
+};
+
+#define HQ4IO_MATERIALS	_IOW('W', 241, struct hq4_material_frame)
 #define HQ4IO_PRESENT	_IOW('W', 240, struct hq4_frame)
 
 #endif

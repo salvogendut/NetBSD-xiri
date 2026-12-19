@@ -4,7 +4,20 @@
 
 #define HQ4_GE_TOKEN(t, n)	(((t) << 8) | (4 * (n)))
 #define HQ4_GE_VERTEX		HQ4_GE_TOKEN(0x00, 3)
+#define HQ4_GE_VERTEX4		HQ4_GE_TOKEN(0x00, 4)
 #define HQ4_GE_COLOUR		HQ4_GE_TOKEN(0x02, 3)
+#define HQ4_GE_COLOUR4		HQ4_GE_TOKEN(0x02, 4)
+#define HQ4_GE_STPQ		HQ4_GE_TOKEN(0x08, 4)
+#define HQ4_GE_TEX_ON		HQ4_GE_TOKEN(0x0b, 0)
+#define HQ4_GE_TEX_OFF		HQ4_GE_TOKEN(0x0c, 0)
+#define HQ4_GE_ZWRITE		HQ4_GE_TOKEN(0x3c, 1)
+#define HQ4_GE_BLEND_FUNC	HQ4_GE_TOKEN(0x3f, 2)
+#define HQ4_GE_BLEND		HQ4_GE_TOKEN(0x65, 1)
+#define HQ4_GE_SHADOW		HQ4_GE_TOKEN(0x7c, 2)
+#define HQ4_GE_SAVE_RSS		HQ4_GE_TOKEN(0xd2, 5)
+#define HQ4_GE_RESTORE_RSS	HQ4_GE_TOKEN(0xd3, 0)
+#define HQ4_GE_SHADOW_IDX	HQ4_GE_TOKEN(0xec, 4)
+#define HQ4_GE_PIXELS(n)	(0x80000000U | ((n) * 4))
 #define HQ4_GE_CLEAR		HQ4_GE_TOKEN(0x15, 0)
 #define HQ4_GE_TRIANGLES	HQ4_GE_TOKEN(0x1a, 0)
 #define HQ4_GE_END		HQ4_GE_TOKEN(0x24, 0)
@@ -30,9 +43,17 @@ bool hq4_ge_idle(bus_space_tag_t, bus_space_handle_t);
 
 struct hq4_vertex;
 struct hq4_frame;
-bool hq4_frame_valid(const struct hq4_frame *);
+struct hq4_material_frame;
+struct hq4_material;
+struct hq4_texture;
+bool hq4_frame_valid(const struct hq4_frame *, bool);
+bool hq4_texture_valid(const struct hq4_texture *);
+bool hq4_materials_valid(const struct hq4_material_frame *,
+    const struct hq4_material *, unsigned *, unsigned *);
 bool hq4_vertices_valid(const struct hq4_vertex *, unsigned);
 bool hq4_ge_draw(bus_space_tag_t, bus_space_handle_t, uint32_t,
-    const struct hq4_frame *, const struct hq4_vertex *);
+    const struct hq4_frame *, const struct hq4_vertex *,
+    const struct hq4_material *, const struct hq4_texture *,
+    uint32_t *const *);
 
 #endif
