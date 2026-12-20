@@ -336,27 +336,114 @@ hq4fb_pixels(struct hq4fb_softc *sc, const struct hq4_transfer *r)
 	}
 }
 
+/*
+ * Conservative horizontal bounds of projected triangles for each band.
+ * Input coordinates have already been checked to be finite and in [-1,1].
+ * The GE uses an identity transform and a window-sized viewport. Project
+ * the magnitude in integer arithmetic and round it down. At most one
+ * pixel of error is introduced. Include a second pixel at both ends for
+ * rasterization rounding. Y runs from the bottom in the GE viewport.
+ */
+struct hq4fb_extent {
+	unsigned left, right;
+};
+
+static inline unsigned
+hq4fb_coord(uint32_t bits, unsigned size)
+{
+	const unsigned exp = (bits >> 23) & 255;
+	const unsigned mant = (bits & 0x7fffff) | 0x800000;
+	const unsigned d = exp < 117 ? 0 :
+	    (unsigned)(((uint64_t)mant * size) >> (150 - exp));
+
+	return (bits >> 31 ? size - d : size + d) / 2;
+}
+
+static void
+hq4fb_extents(const struct hq4_frame *f, const struct hq4_vertex *v,
+    struct hq4fb_extent *bands)
+{
+	const unsigned n = howmany(f->height, BAND);
+	const bool black = (f->clear[0] | f->clear[1] | f->clear[2]) == 0;
+
+	for (unsigned i = 0; i < n; i++) {
+		bands[i].left = black ? f->width : 0;
+		bands[i].right = black ? 0 : f->width;
+	}
+	/* Let the GE do all colour conversion on a non-black clear. */
+	if (!black)
+		return;
+	for (unsigned i = 0; i < f->triangles; i++, v += 3) {
+		unsigned x0 = f->width, x1 = 0, y0 = f->height, y1 = 0;
+		for (unsigned k = 0; k < 3; k++) {
+			unsigned x = hq4fb_coord(v[k].xyz[0], f->width);
+			unsigned y = hq4fb_coord(v[k].xyz[1] ^ 0x80000000U,
+			    f->height);
+			x0 = MIN(x0, x);
+			x1 = MAX(x1, x);
+			y0 = MIN(y0, y);
+			y1 = MAX(y1, y);
+		}
+		x0 = x0 > 2 ? rounddown2(x0 - 2, 8) : 0;
+		x1 = MIN(f->width, roundup2(x1 + 3, 8));
+		y0 = y0 > 2 ? (y0 - 2) / BAND : 0;
+		y1 = MIN(f->height - 1, y1 + 2) / BAND;
+		for (unsigned j = y0; j <= y1; j++) {
+			bands[j].left = MIN(bands[j].left, x0);
+			bands[j].right = MAX(bands[j].right, x1);
+		}
+	}
+}
+
+/* Keep both the X mapping and the front-page snapshot coherent, including
+ * pixels occupied by a previous frame. Stay inside the window even when
+ * a whole band was cleared by the GE. */
+static void
+hq4fb_black(struct hq4fb_softc *sc, unsigned x, unsigned y,
+    unsigned width, unsigned height)
+{
+	if (!width)
+		return;
+	unsigned off = y * HQ4_WIDTH + x;
+	for (unsigned i = 0; i < height; i++, off += HQ4_WIDTH) {
+		memset(sc->pixels + off, 0, width * sizeof(uint32_t));
+		memset(sc->previous + off, 0, width * sizeof(uint32_t));
+	}
+}
+
 /* Submit the next read before processing the previous one. There is
  * only one outstanding transfer. The two bands never share a cache line.
  */
 static bool
-hq4fb_readback(struct hq4fb_softc *sc, const struct hq4_frame *f)
+hq4fb_readback(struct hq4fb_softc *sc, const struct hq4_frame *f,
+    const struct hq4_vertex *v)
 {
 	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
 	struct hq4_transfer last = { 0 };
-	struct hq4_transfer r = {
-		.x = f->x, .width = f->width, .stride = f->width * 4,
-	};
+	struct hq4_transfer r = { 0 };
+	struct hq4fb_extent bands[HQ4_HEIGHT / BAND];
 
+	hq4fb_extents(f, v, bands);
 	for (unsigned row = 0; row < f->height; row += BAND) {
+		struct hq4fb_extent b = bands[row / BAND];
 		r.y = f->y + row;
 		r.height = MIN(BAND, f->height - row);
+		if (b.left >= b.right) {
+			hq4fb_black(sc, f->x, r.y, f->width, r.height);
+			continue;
+		}
+		r.x = f->x + b.left;
+		r.width = b.right - b.left;
+		r.stride = r.width * 4;
 		const unsigned size = r.height * r.stride;
 		if (!hq4fb_ready(sc))
 			return false;
 		bus_dmamap_sync(tag, sc->map, HQ4_PAGE + r.start, size,
 		    BUS_DMASYNC_PREREAD);
 		hq4_dma_download(sc->st, sc->h, &r);
+		hq4fb_black(sc, f->x, r.y, b.left, r.height);
+		hq4fb_black(sc, f->x + b.right, r.y, f->width - b.right,
+		    r.height);
 		if (last.height)
 			hq4fb_pixels(sc, &last);
 		if (!hq4_dma_finish(sc->st, sc->h, &sc->dma_stalls.ev_count))
@@ -366,7 +453,8 @@ hq4fb_readback(struct hq4fb_softc *sc, const struct hq4_frame *f)
 		last = r;
 		r.start ^= BAND_BYTES;
 	}
-	hq4fb_pixels(sc, &last);
+	if (last.height)
+		hq4fb_pixels(sc, &last);
 	return true;
 }
 
@@ -399,7 +487,7 @@ hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	/* Re-establish the desktop's top-down pixel and register state. */
 	hq4_setup(st, h);
 	hq4_cmd(st, h, IMPACTSR_CMD_DRBPOINTERS, page, false);
-	if (!hq4fb_readback(sc, f) || !hq4_ge_idle(st, h))
+	if (!hq4fb_readback(sc, f, v) || !hq4_ge_idle(st, h))
 		goto timeout;
 	/* Switch the display pointer only after the last DMA has finished. */
 	bus_space_write_1(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_INDEX, 0);

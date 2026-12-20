@@ -208,6 +208,18 @@ hq4_in_strip(const struct hq4_vertex *v, int32_t min, int32_t max)
 	    hq4_ykey(v + 2) > max));
 }
 
+/* A repeated position alone is insufficient. A seam can change the
+ * colour, alpha or projective texture coordinates on either vertex. */
+static inline bool
+hq4_same_vertex(const struct hq4_vertex *a, const struct hq4_material *ma,
+    unsigned i, const struct hq4_vertex *b, const struct hq4_material *mb,
+    unsigned j)
+{
+	return ma->alpha[i] == mb->alpha[j] &&
+	    memcmp(a + i, b + j, sizeof(*a)) == 0 &&
+	    memcmp(ma->stq[i], mb->stq[j], sizeof(ma->stq[i])) == 0;
+}
+
 /* Keep primitive order. Each vertex is a whole number of FIFO pairs:
  * RGBA + XYZW(1), or RGBA + STPQ + XYZ. Change state outside begin/end
  * and put the GE back in its opaque state before the next clear. */
@@ -217,22 +229,25 @@ hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
     const struct hq4_material *m, const struct hq4_texture *textures,
     int32_t min, int32_t max)
 {
-	const uint32_t end[] = { HQ4_GE_END, HQ4_GE_TEX_OFF };
+	uint32_t end[] = { HQ4_GE_END, HQ4_GE_TEX_OFF };
 	const uint32_t reset[] = { HQ4_GE_BLEND, 0, HQ4_GE_ZWRITE, 1 };
 	uint32_t batch[64];
 	unsigned used = 0;
 	const struct hq4_material *last = NULL;
+	const struct hq4_vertex *prev = NULL;
+	bool odd = true;
 
 	for (unsigned i = 0; i < f->triangles; i++, v += 3, m++) {
 		if (!hq4_in_strip(v, min, max))
 			continue;
+		unsigned first = 0;
 		if (last == NULL || m->flags != last->flags ||
 		    m->texture != last->texture) {
 			const uint32_t begin[] = {
 				HQ4_GE_BLEND_FUNC, 0x302, 0x303, /* src alpha, 1-a */
 				HQ4_GE_BLEND, !!(m->flags & HQ4_SRC_ALPHA),
 				HQ4_GE_ZWRITE, !(m->flags & HQ4_KEEP_Z),
-				HQ4_GE_TRIANGLES,
+				m->texture ? HQ4_GE_TSTRIP : HQ4_GE_TRIANGLES,
 			};
 			if (last && (!hq4_ge_emit(st, h, batch, used) ||
 			    !hq4_ge_emit(st, h, end, __arraycount(end))))
@@ -243,9 +258,29 @@ hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
 				return false;
 			if (!hq4_ge_emit(st, h, begin, __arraycount(begin)))
 				return false;
-			last = m;
+			end[0] = m->texture ? HQ4_GE_END_TSTRIP : HQ4_GE_END;
+			odd = true;
+		} else if (m->texture) {
+			/* A strip retains the last two vertices. The GE reverses
+			 * them on odd triangles. Restart on any difference. */
+			if (hq4_same_vertex(v, m, 0, prev, last, odd ? 2 : 0) &&
+			    hq4_same_vertex(v, m, 1, prev, last, odd ? 1 : 2)) {
+				first = 2;
+				odd = !odd;
+			} else {
+				if (used + 2 > __arraycount(batch)) {
+					if (!hq4_ge_emit(st, h, batch, used))
+						return false;
+					used = 0;
+				}
+				batch[used++] = HQ4_GE_END_TSTRIP;
+				batch[used++] = HQ4_GE_TSTRIP;
+				odd = true;
+			}
 		}
-		for (unsigned k = 0; k < 3; k++) {
+		last = m;
+		prev = v;
+		for (unsigned k = first; k < 3; k++) {
 			if (used + 14 > __arraycount(batch)) {
 				if (!hq4_ge_emit(st, h, batch, used))
 					return false;
