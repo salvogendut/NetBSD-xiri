@@ -80,6 +80,46 @@ struct hq4_scene {
 	struct hq4_texture textures[HQ4_SCENE_TEXTURES];
 };
 
+/* Version 4 adds opaque triangles lit and transformed by GE11. The
+ * window remains a complete scene. For HQ4_LIT only, the material's
+ * texture field selects a 1-based lighting record. Vertex xyz[1] is
+ * projected Y for depth strip selection. Set xyz[0] and xyz[2] to zero.
+ * rgb holds object position and stq holds the object normal. Alpha must
+ * be one. Lighting combines one directional light and one point light
+ * with precomputed RGB material products and normal normalization.
+ * Matrix, position and normal magnitudes are bounded by 65536. The
+ * model-view matrix is affine. Colours and shininess are in [0,1] and
+ * [0,128] respectively.
+ * All other triangles have the unchanged version 3 representation.
+ */
+#define HQ4_LIT_VERSION		4
+#define HQ4_LIT			4
+#define HQ4_MAX_LIGHTING	128
+
+struct hq4_light {
+	uint32_t position[3], ambient[3], diffuse[3], specular[3];
+};
+
+struct hq4_lighting {
+	uint32_t view[16], projection[16];	/* column major */
+	uint32_t emission[3], shininess;
+	struct hq4_light source[2];	/* eye space, directional then point */
+};
+
+struct hq4_lit_scene {
+	struct hq4_scene scene;
+	uint64_t lighting;	/* user address of count lighting records */
+	/*
+	 * On success the driver returns the resident texture generation.
+	 * Resubmit it only for identical texels in identical slots. The
+	 * driver checks the layout and uses the supplied copies if the
+	 * generation has expired. Pass zero with new texels.
+	 */
+	uint64_t generation;
+	uint32_t count, reserved;
+};
+
+#define HQ4IO_LIT		_IOWR('W', 243, struct hq4_lit_scene)
 #define HQ4IO_SCENE		_IOW('W', 242, struct hq4_scene)
 #define HQ4IO_MATERIALS	_IOW('W', 241, struct hq4_material_frame)
 #define HQ4IO_PRESENT	_IOW('W', 240, struct hq4_frame)
