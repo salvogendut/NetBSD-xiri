@@ -67,9 +67,39 @@ ATF_TC_BODY(t_precision, tc)
 	ATF_CHECK(y == 2.0L);
 }
 
+ATF_TC(t_single_add_tiny);
+
+ATF_TC_HEAD(t_single_add_tiny, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Adding or subtracting a subnormal preserves a normal fraction");
+}
+
+ATF_TC_BODY(t_single_add_tiny, tc)
+{
+	/*
+	 * On MIPS a subnormal operand can send add.s and sub.s through
+	 * the kernel FPU emulator.  Retain a nonzero fraction so that a
+	 * bad normalization shift cannot silently give the right power of 2.
+	 */
+	volatile float a = 0.1875f;
+	volatile float tiny = FLT_MIN / 2;
+	volatile float r;
+
+	r = a + tiny;
+	ATF_CHECK_EQ(r, a);
+	r = tiny + a;
+	ATF_CHECK_EQ(r, a);
+	r = a - tiny;
+	ATF_CHECK_EQ(r, a);
+	r = tiny - a;
+	ATF_CHECK_EQ(r, -a);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, t_precision);
+	ATF_TP_ADD_TC(tp, t_single_add_tiny);
 
 	return atf_no_error();
 }
