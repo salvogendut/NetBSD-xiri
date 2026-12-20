@@ -41,7 +41,6 @@
 #error IP30_HQ4_RENDER requires IMPACT_DMA
 #endif
 #include "hq4_gl.h"
-#include "hq4io.h"
 #endif
 #ifdef IMPACT_DMA
 #include "hq4_dma.h"
@@ -61,6 +60,12 @@
 CTASSERT(HQ4_WIDTH % SPAN == 0 && HQ4_WIDTH / SPAN <= 64);
 CTASSERT(HQ4_HEIGHT % BAND == 0 && HQ4_HEIGHT / BAND == 64);
 
+#ifdef IP30_HQ4_RENDER
+struct hq4_tram {
+	struct hq4_image images[HQ4_SCENE_TEXTURES];
+};
+#endif
+
 struct hq4fb_softc {
 	struct genfb_softc gen;
 	bus_space_tag_t st;
@@ -74,8 +79,9 @@ struct hq4fb_softc {
 #endif
 	struct evcnt spans, fills, pio, dma, bytes, fifo_stalls, dma_stalls;
 #ifdef IP30_HQ4_RENDER
-	struct evcnt frames, triangles, blended, textured;
+	struct evcnt frames, triangles, blended, textured, loads, reused;
 	bool tram;
+	struct hq4_tram *resident;
 	uint64_t changed;
 	unsigned last_x, last_y, last_w, last_h;
 	bool graphics, render, ge_ready, front_b;
@@ -505,6 +511,37 @@ timeout:
 	return EIO;
 }
 
+static void
+hq4fb_free_images(struct hq4_tram *list)
+{
+	if (!list)
+		return;
+	for (unsigned i = 0; i < HQ4_SCENE_TEXTURES; i++) {
+		const struct hq4_image *img = &list->images[i];
+		const struct hq4_texture *t = &img->texture;
+		if (img->pixels)
+			kmem_free(img->pixels, t->width * t->height * 4);
+	}
+	kmem_free(list, sizeof(*list));
+}
+
+/*
+ * Only compare kernel snapshots, with the board locked through the flip.
+ * Each candidate owns disjoint pages. A slot may be skipped only when
+ * every byte and the layout at its destination match the previous frame.
+ * The sampler (including the filter) is still programmed at every bind.
+ */
+static bool
+hq4fb_resident(const struct hq4_image *img, const struct hq4_image *old)
+{
+	const struct hq4_texture *t = &img->texture;
+
+	return img->pixels && old->pixels && img->page == old->page &&
+	    img->compact == old->compact && t->width == old->texture.width &&
+	    t->height == old->texture.height &&
+	    memcmp(img->pixels, old->pixels, t->width * t->height * 4) == 0;
+}
+
 static int
 hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
     unsigned abi, uint64_t materials, const struct hq4_texture *textures,
@@ -512,7 +549,8 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 {
 	struct hq4_vertex *v;
 	struct hq4_material *m = NULL;
-	struct hq4_image images[HQ4_SCENE_TEXTURES] = { 0 };
+	struct hq4_tram *next = NULL;
+	struct hq4_image *images = NULL;
 	const unsigned count = !textures ? 0 :
 	    abi == HQ4_SCENE_VERSION ? HQ4_SCENE_TEXTURES : HQ4_MAX_TEXTURES;
 	size_t size, msize = 0;
@@ -554,33 +592,48 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 		if (!error && !hq4_materials_valid(f, m, textures, count,
 		    &blended, &textured))
 			error = EINVAL;
-		for (unsigned i = 0; !error && i < count; i++) {
+		if (!error && textured) {
+			next = kmem_zalloc(sizeof(*next), KM_SLEEP);
+			images = next->images;
+		}
+		for (unsigned i = 0; images && !error && i < count; i++) {
 			const struct hq4_texture *t = &textures[i];
 			if (!t->texels)
 				continue;
 			const size_t bytes = t->width * t->height * 4;
-			images[i].texture = t;
+			images[i].texture = *t;
+			images[i].texture.texels = 0;
 			images[i].pixels = kmem_alloc(bytes, KM_SLEEP);
 			error = copyin((const void *)(uintptr_t)t->texels,
 			    images[i].pixels, bytes);
 		}
-		if (!error && !hq4_ge_layout(images, count))
+		if (!error && images && !hq4_ge_layout(images, count))
 			error = E2BIG;
 	}
 	if (error == 0) {
 		mutex_enter(&sc->lock);
-		error = hq4fb_present(sc, f, v, m, images, count);
+		if (images && sc->resident) {
+			for (unsigned i = 0; i < count; i++)
+				images[i].resident = hq4fb_resident(&images[i],
+				    &sc->resident->images[i]);
+		}
+		error = hq4fb_present(sc, f, v, m, images, images ? count : 0);
 		if (!error) {
+			struct hq4_tram *old = sc->resident;
+			sc->resident = next;
+			next = old;
 			sc->blended.ev_count += blended;
 			sc->textured.ev_count += textured;
+			for (unsigned i = 0; images && i < count; i++) {
+				if (images[i].resident)
+					sc->reused.ev_count++;
+				else if (images[i].pixels)
+					sc->loads.ev_count++;
+			}
 		}
 		mutex_exit(&sc->lock);
 	}
-	for (unsigned i = 0; i < count; i++) {
-		const struct hq4_texture *t = &textures[i];
-		if (images[i].pixels)
-			kmem_free(images[i].pixels, t->width * t->height * 4);
-	}
+	hq4fb_free_images(next);
 	if (m)
 		kmem_free(m, msize);
 	kmem_free(v, size);
@@ -663,6 +716,8 @@ hq4fb_update(void *arg)
 	COUNT(triangles, "GE triangles");
 	COUNT(blended, "GE blended");
 	COUNT(textured, "GE textured");
+	COUNT(loads, "GE loads");
+	COUNT(reused, "GE reused");
 #endif
 #undef COUNT
 #ifdef IMPACT_DMA
@@ -701,9 +756,14 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 	struct hq4fb_softc *sc = v;
 
 	if (cmd == WSDISPLAYIO_SMODE) {
+		struct hq4_tram *old;
+
 		mutex_enter(&sc->lock);
+		old = sc->resident;
+		sc->resident = NULL;
 		sc->graphics = *(int *)data == WSDISPLAYIO_MODE_DUMBFB;
 		mutex_exit(&sc->lock);
+		hq4fb_free_images(old);
 	}
 	if (cmd == HQ4IO_PRESENT)
 		return hq4fb_draw(sc, data, HQ4_FRAME_VERSION, 0, NULL,

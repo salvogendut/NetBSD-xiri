@@ -2,6 +2,8 @@
 #ifndef _IP30_HQ4_GL_H_
 #define _IP30_HQ4_GL_H_
 
+#include "hq4io.h"
+
 #define HQ4_GE_TOKEN(t, n)	(((t) << 8) | (4 * (n)))
 #define HQ4_GE_VERTEX		HQ4_GE_TOKEN(0x00, 3)
 #define HQ4_GE_VERTEX4		HQ4_GE_TOKEN(0x00, 4)
@@ -43,15 +45,11 @@ bool hq4_ge_emit(bus_space_tag_t, bus_space_handle_t, const uint32_t *,
     unsigned);
 bool hq4_ge_idle(bus_space_tag_t, bus_space_handle_t);
 
-struct hq4_vertex;
-struct hq4_frame;
-struct hq4_material;
-struct hq4_texture;
 struct hq4_image {
-	const struct hq4_texture *texture;
+	struct hq4_texture texture;
 	uint32_t *pixels;
 	unsigned page;
-	bool compact;
+	bool compact, resident;
 };
 bool hq4_frame_valid(const struct hq4_frame *, unsigned);
 bool hq4_texture_valid(const struct hq4_texture *, unsigned);

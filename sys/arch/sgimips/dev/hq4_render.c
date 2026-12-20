@@ -4,7 +4,6 @@
 #include <sys/systm.h>
 #include "hq4_pio.h"
 #include "hq4_gl.h"
-#include "hq4io.h"
 
 CTASSERT(sizeof(struct hq4_frame) == 48);
 CTASSERT(sizeof(struct hq4_vertex) == 24);
@@ -125,7 +124,7 @@ hq4_ge_layout(struct hq4_image *images, unsigned count)
 		struct hq4_image *img = &images[i];
 		if (!img->pixels)
 			continue;
-		const struct hq4_texture *t = img->texture;
+		const struct hq4_texture *t = &img->texture;
 		const unsigned n = t->width * t->height;
 		img->compact = count > HQ4_MAX_TEXTURES &&
 		    hq4_rgba4(img->pixels, n);
@@ -152,7 +151,7 @@ static bool
 hq4_ge_upload(bus_space_tag_t st, bus_space_handle_t h,
     const struct hq4_image *img)
 {
-	const struct hq4_texture *t = img->texture;
+	const struct hq4_texture *t = &img->texture;
 	const uint32_t w = t->width, height = t->height;
 	const uint32_t load[] = {
 		HQ4_GE_IDENTITY, HQ4_GE_TEX_OFF,
@@ -183,7 +182,7 @@ static bool
 hq4_ge_bind(bus_space_tag_t st, bus_space_handle_t h,
     const struct hq4_image *img)
 {
-	const struct hq4_texture *t = img->texture;
+	const struct hq4_texture *t = &img->texture;
 	const uint32_t depth = img->compact ? 0 : 4;
 	const uint32_t size = hq4_size(t);
 	const uint32_t bind[] = {
@@ -425,9 +424,10 @@ hq4_ge_draw(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
 	const unsigned bottom = HQ4_HEIGHT - f->y - f->height;
 	int origin = bottom % HQ4_LINES;
 
-	/* Load once per frame. All strips share the same texture RAM. */
+	/* Load changed images once. All strips share the same texture RAM. */
 	for (unsigned i = 0; i < count; i++) {
-		if (images[i].pixels && !hq4_ge_upload(st, h, &images[i]))
+		if (images[i].pixels && !images[i].resident &&
+		    !hq4_ge_upload(st, h, &images[i]))
 			return false;
 	}
 	page += bottom / HQ4_LINES * HQ4_TILES;
