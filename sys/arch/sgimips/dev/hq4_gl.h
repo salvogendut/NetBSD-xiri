@@ -45,17 +45,22 @@ bool hq4_ge_idle(bus_space_tag_t, bus_space_handle_t);
 
 struct hq4_vertex;
 struct hq4_frame;
-struct hq4_material_frame;
 struct hq4_material;
 struct hq4_texture;
-bool hq4_frame_valid(const struct hq4_frame *, bool);
-bool hq4_texture_valid(const struct hq4_texture *);
-bool hq4_materials_valid(const struct hq4_material_frame *,
-    const struct hq4_material *, unsigned *, unsigned *);
+struct hq4_image {
+	const struct hq4_texture *texture;
+	uint32_t *pixels;
+	unsigned page;
+	bool compact;
+};
+bool hq4_frame_valid(const struct hq4_frame *, unsigned);
+bool hq4_texture_valid(const struct hq4_texture *, unsigned);
+bool hq4_materials_valid(const struct hq4_frame *, const struct hq4_material *,
+    const struct hq4_texture *, unsigned, unsigned *, unsigned *);
 bool hq4_vertices_valid(const struct hq4_vertex *, unsigned);
+bool hq4_ge_layout(struct hq4_image *, unsigned);
 bool hq4_ge_draw(bus_space_tag_t, bus_space_handle_t, uint32_t,
     const struct hq4_frame *, const struct hq4_vertex *,
-    const struct hq4_material *, const struct hq4_texture *,
-    uint32_t *const *);
+    const struct hq4_material *, const struct hq4_image *, unsigned);
 
 #endif

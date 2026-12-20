@@ -461,7 +461,7 @@ hq4fb_readback(struct hq4fb_softc *sc, const struct hq4_frame *f,
 static int
 hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
     const struct hq4_vertex *v, const struct hq4_material *m,
-    const struct hq4_texture *textures, uint32_t *const *texels)
+    const struct hq4_image *images, unsigned count)
 {
 	const uint32_t page = sc->front_b ? HQ4_GE_FRONT : HQ4_GE_BACK;
 	bus_space_tag_t st = sc->st;
@@ -481,7 +481,7 @@ hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	}
 	if (!hq4fb_ready(sc) || !hq4fb_restore(sc, f, page))
 		goto timeout;
-	if (!hq4_ge_draw(st, h, page, f, v, m, textures, texels))
+	if (!hq4_ge_draw(st, h, page, f, v, m, images, count))
 		goto timeout;
 
 	/* Re-establish the desktop's top-down pixel and register state. */
@@ -507,12 +507,16 @@ timeout:
 
 static int
 hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
-    const struct hq4_material_frame *p, int flags, struct lwp *l)
+    unsigned abi, uint64_t materials, const struct hq4_texture *textures,
+    int flags, struct lwp *l)
 {
 	struct hq4_vertex *v;
 	struct hq4_material *m = NULL;
-	uint32_t *texels[HQ4_MAX_TEXTURES] = { NULL };
-	size_t size, msize = 0, bytes[HQ4_MAX_TEXTURES] = { 0 };
+	struct hq4_image images[HQ4_SCENE_TEXTURES] = { 0 };
+	const unsigned count = !textures ? 0 :
+	    abi == HQ4_SCENE_VERSION ? HQ4_SCENE_TEXTURES : HQ4_MAX_TEXTURES;
+	size_t size, msize = 0;
+	unsigned total = 0;
 	unsigned blended = 0, textured = 0;
 	int error;
 
@@ -526,50 +530,57 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	error = kauth_authorize_generic(l->l_cred, KAUTH_GENERIC_ISSUSER, NULL);
 	if (error)
 		return error;
-	if (!hq4_frame_valid(f, p != NULL))
+	if (!hq4_frame_valid(f, abi))
 		return EINVAL;
-	if (p) {
-		for (unsigned i = 0; i < HQ4_MAX_TEXTURES; i++) {
-			const struct hq4_texture *t = &p->textures[i];
-			if (!hq4_texture_valid(t))
-				return EINVAL;
-			if (t->texels && !sc->tram)
-				return EOPNOTSUPP;
-			bytes[i] = t->width * t->height * sizeof(uint32_t);
-		}
+	for (unsigned i = 0; i < count; i++) {
+		const struct hq4_texture *t = &textures[i];
+		if (!hq4_texture_valid(t, abi))
+			return EINVAL;
+		if (t->texels && !sc->tram)
+			return EOPNOTSUPP;
+		total += t->width * t->height;
+		if (total > HQ4_SCENE_TEXELS)
+			return E2BIG;
 	}
 	size = 3 * f->triangles * sizeof(*v);
 	v = kmem_alloc(size, KM_SLEEP);
 	error = copyin((const void *)(uintptr_t)f->vertices, v, size);
 	if (error == 0 && !hq4_vertices_valid(v, 3 * f->triangles))
 		error = EINVAL;
-	if (error == 0 && p) {
+	if (error == 0 && textures) {
 		msize = f->triangles * sizeof(*m);
 		m = kmem_alloc(msize, KM_SLEEP);
-		error = copyin((const void *)(uintptr_t)p->materials, m, msize);
-		if (!error && !hq4_materials_valid(p, m, &blended, &textured))
+		error = copyin((const void *)(uintptr_t)materials, m, msize);
+		if (!error && !hq4_materials_valid(f, m, textures, count,
+		    &blended, &textured))
 			error = EINVAL;
-		for (unsigned i = 0; !error && i < HQ4_MAX_TEXTURES; i++) {
-			if (!bytes[i])
+		for (unsigned i = 0; !error && i < count; i++) {
+			const struct hq4_texture *t = &textures[i];
+			if (!t->texels)
 				continue;
-			texels[i] = kmem_alloc(bytes[i], KM_SLEEP);
-			const uintptr_t addr = p->textures[i].texels;
-			error = copyin((const void *)addr, texels[i], bytes[i]);
+			const size_t bytes = t->width * t->height * 4;
+			images[i].texture = t;
+			images[i].pixels = kmem_alloc(bytes, KM_SLEEP);
+			error = copyin((const void *)(uintptr_t)t->texels,
+			    images[i].pixels, bytes);
 		}
+		if (!error && !hq4_ge_layout(images, count))
+			error = E2BIG;
 	}
 	if (error == 0) {
 		mutex_enter(&sc->lock);
-		error = hq4fb_present(sc, f, v, m, p ? p->textures : NULL,
-		    texels);
+		error = hq4fb_present(sc, f, v, m, images, count);
 		if (!error) {
 			sc->blended.ev_count += blended;
 			sc->textured.ev_count += textured;
 		}
 		mutex_exit(&sc->lock);
 	}
-	for (unsigned i = 0; i < HQ4_MAX_TEXTURES; i++)
-		if (texels[i])
-			kmem_free(texels[i], bytes[i]);
+	for (unsigned i = 0; i < count; i++) {
+		const struct hq4_texture *t = &textures[i];
+		if (images[i].pixels)
+			kmem_free(images[i].pixels, t->width * t->height * 4);
+	}
 	if (m)
 		kmem_free(m, msize);
 	kmem_free(v, size);
@@ -695,10 +706,17 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		mutex_exit(&sc->lock);
 	}
 	if (cmd == HQ4IO_PRESENT)
-		return hq4fb_draw(sc, data, NULL, flag, l);
+		return hq4fb_draw(sc, data, HQ4_FRAME_VERSION, 0, NULL,
+		    flag, l);
 	if (cmd == HQ4IO_MATERIALS) {
 		const struct hq4_material_frame *p = data;
-		return hq4fb_draw(sc, &p->frame, p, flag, l);
+		return hq4fb_draw(sc, &p->frame, HQ4_MATERIAL_VERSION,
+		    p->materials, p->textures, flag, l);
+	}
+	if (cmd == HQ4IO_SCENE) {
+		const struct hq4_scene *p = data;
+		return hq4fb_draw(sc, &p->frame, HQ4_SCENE_VERSION,
+		    p->materials, p->textures, flag, l);
 	}
 #endif
 	if (cmd == WSDISPLAYIO_GTYPE) {
