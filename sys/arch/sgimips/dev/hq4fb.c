@@ -84,6 +84,8 @@ struct hq4fb_softc {
 	struct hq4_tram *resident;
 	uint64_t changed;
 	unsigned last_x, last_y, last_w, last_h;
+	struct genfb_colormap_callback cmap;
+	bool gamma_set;
 	bool graphics, render, ge_ready, front_b;
 #endif
 	kmutex_t lock;
@@ -749,6 +751,37 @@ hq4fb_update(void *arg)
 	}
 }
 
+#ifdef IP30_HQ4_RENDER
+/* HQ4 DCB device 6. The address register takes one byte. Three
+ * writes to CRS 1 set one RGB entry, most significant byte first.
+ * Keep the firmware's half-step offset in the low two bits. */
+#define	HQ4_DAC_ADDR	0x071808
+#define	HQ4_DAC_RGB	0x071890
+
+static void
+hq4fb_gamma(struct hq4fb_softc *sc, int idx, int r, int g, int b)
+{
+	KASSERT(mutex_owned(&sc->lock));
+	bus_space_write_1(sc->st, sc->h, HQ4_DAC_ADDR, idx);
+	bus_space_write_2(sc->st, sc->h, HQ4_DAC_RGB, (r << 8) | 2);
+	bus_space_write_2(sc->st, sc->h, HQ4_DAC_RGB, (g << 8) | 2);
+	bus_space_write_2(sc->st, sc->h, HQ4_DAC_RGB, (b << 8) | 2);
+}
+
+static void
+hq4fb_setcolor(void *cookie, int idx, int r, int g, int b)
+{
+	struct hq4fb_softc *sc = cookie;
+
+	mutex_enter(&sc->lock);
+	if (sc->graphics && !sc->stopped) {
+		hq4fb_gamma(sc, idx, r, g, b);
+		sc->gamma_set = true;
+	}
+	mutex_exit(&sc->lock);
+}
+#endif
+
 static int
 hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 {
@@ -762,6 +795,11 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		old = sc->resident;
 		sc->resident = NULL;
 		sc->graphics = *(int *)data == WSDISPLAYIO_MODE_DUMBFB;
+		if (!sc->graphics && sc->gamma_set && !sc->stopped) {
+			for (int i = 0; i < 256; i++)
+				hq4fb_gamma(sc, i, i, i, i);
+			sc->gamma_set = false;
+		}
 		mutex_exit(&sc->lock);
 		hq4fb_free_images(old);
 	}
@@ -918,6 +956,11 @@ hq4fb_finalize(device_t self)
 	prop_dictionary_set_bool(props, "enable_shadowfb", false);
 	prop_dictionary_set_bool(props, "is_console", device_unit(self) == 0);
 	mutex_init(&sc->lock, MUTEX_DEFAULT, IPL_NONE);
+#ifdef IP30_HQ4_RENDER
+	sc->cmap.gcc_cookie = sc;
+	sc->cmap.gcc_set_mapreg = hq4fb_setcolor;
+	prop_dictionary_set_uint64(props, "cmap_callback", (uintptr_t)&sc->cmap);
+#endif
 	genfb_init(&sc->gen);
 	if (sc->gen.sc_private == NULL || genfb_attach(&sc->gen, &ops) != 0) {
 		aprint_error_dev(self, "cannot initialize genfb\n");
