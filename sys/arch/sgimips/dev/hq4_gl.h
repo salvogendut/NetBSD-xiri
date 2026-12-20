@@ -61,13 +61,15 @@ struct hq4_image {
 };
 bool hq4_frame_valid(const struct hq4_frame *, unsigned);
 bool hq4_texture_valid(const struct hq4_texture *, unsigned);
+bool hq4_lighting_valid(const struct hq4_lighting *, unsigned);
 bool hq4_materials_valid(const struct hq4_frame *, const struct hq4_material *,
-    const struct hq4_texture *, unsigned, unsigned *, unsigned *);
+    const struct hq4_texture *, unsigned, unsigned *, unsigned *,
+    const struct hq4_vertex *, unsigned, unsigned *);
 bool hq4_vertices_valid(const struct hq4_vertex *, unsigned);
 bool hq4_ge_layout(struct hq4_image *, unsigned, const struct hq4_image *);
 bool hq4_ge_draw(bus_space_tag_t, bus_space_handle_t, uint32_t,
     const struct hq4_frame *, const struct hq4_vertex *,
     const struct hq4_material *, const struct hq4_image *, unsigned,
-    const struct hq4_extent *);
+    const struct hq4_lighting *, const struct hq4_extent *);
 
 #endif
