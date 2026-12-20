@@ -76,11 +76,27 @@ hq4_ge_emit(bus_space_tag_t st, bus_space_handle_t h, const uint32_t *words,
 {
 	if (n & 1)
 		return false;
-	for (unsigned i = 0; i < n; i += 2) {
-		if ((i & 63) == 0 && !hq4_fifo_empty(st, h))
+	while (n) {
+		const unsigned burst = MIN(n, 64);
+		const uint32_t *end = words + burst;
+		if (!hq4_fifo_empty(st, h))
 			return false;
-		bus_space_write_8(st, h, IMPACTSR_CFIFO,
-		    (uint64_t)words[i] << 32 | words[i + 1]);
+		/* Big-endian aligned command pairs can use one load.
+		 * Short setup arrays only guarantee 32-bit alignment. */
+		if (BYTE_ORDER == BIG_ENDIAN && ((uintptr_t)words & 7) == 0) {
+			while (words != end) {
+				const uint64_t *p = (const uint64_t *)words;
+				bus_space_write_8(st, h, IMPACTSR_CFIFO, *p);
+				words += 2;
+			}
+		} else {
+			while (words != end) {
+				bus_space_write_8(st, h, IMPACTSR_CFIFO,
+				    (uint64_t)words[0] << 32 | words[1]);
+				words += 2;
+			}
+		}
+		n -= burst;
 	}
 	return true;
 }

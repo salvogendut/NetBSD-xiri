@@ -116,7 +116,8 @@ hq4_rgba4(const uint32_t *pixels, unsigned n)
 }
 
 bool
-hq4_ge_layout(struct hq4_image *images, unsigned count)
+hq4_ge_layout(struct hq4_image *images, unsigned count,
+    const struct hq4_image *previous)
 {
 	unsigned page = 0;
 
@@ -126,9 +127,23 @@ hq4_ge_layout(struct hq4_image *images, unsigned count)
 			continue;
 		const struct hq4_texture *t = &img->texture;
 		const unsigned n = t->width * t->height;
+		/*
+		 * Compare the two kernel snapshots with the board locked.
+		 * Identical compact texels already passed the nibble test.
+		 * Reuse the upload only at the same page and format. The
+		 * sampler is still programmed at every bind.
+		 */
+		const struct hq4_image *old = previous ? previous + i : NULL;
+		const bool same = old && old->pixels &&
+		    t->width == old->texture.width &&
+		    t->height == old->texture.height &&
+		    memcmp(img->pixels, old->pixels,
+		    n * sizeof(*img->pixels)) == 0;
 		img->compact = count > HQ4_MAX_TEXTURES &&
-		    hq4_rgba4(img->pixels, n);
+		    ((same && old->compact) || hq4_rgba4(img->pixels, n));
 		img->page = page;
+		img->resident = same && old->page == page &&
+		    img->compact == old->compact;
 		page += howmany(n * (img->compact ? 2 : 4), 16384);
 	}
 	return page <= 256;
@@ -263,9 +278,10 @@ hq4_same_vertex(const struct hq4_vertex *a, const struct hq4_material *ma,
 	    memcmp(ma->stq[i], mb->stq[j], sizeof(ma->stq[i])) == 0;
 }
 
-/* Keep primitive order. Each vertex is a whole number of FIFO pairs:
- * RGBA + XYZW(1), or RGBA + STPQ + XYZ. Change state outside begin/end
- * and put the GE back in its opaque state before the next clear. */
+/* Each vertex occupies whole FIFO pairs. The GE defaults the fourth
+ * component to one, so an opaque untextured vertex needs just RGB and
+ * XYZ. Keep RGBA + XYZW(1) for other untextured vertices, and RGBA +
+ * STPQ + XYZ for textures. Restore opaque state before the next clear. */
 static bool
 hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
     const struct hq4_frame *f, const struct hq4_vertex *v,
@@ -274,7 +290,7 @@ hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
 {
 	uint32_t end[] = { HQ4_GE_END, HQ4_GE_TEX_OFF };
 	const uint32_t reset[] = { HQ4_GE_BLEND, 0, HQ4_GE_ZWRITE, 1 };
-	uint32_t batch[64];
+	uint32_t batch[64] __aligned(8);
 	unsigned used = 0;
 	const struct hq4_material *last = NULL;
 	const struct hq4_vertex *prev = NULL;
@@ -329,6 +345,15 @@ hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
 					return false;
 				used = 0;
 			}
+			if (!m->texture && m->alpha[k] == HQ4_GE_ONE) {
+				batch[used++] = HQ4_GE_COLOUR;
+				for (unsigned j = 0; j < 3; j++)
+					batch[used++] = v[k].rgb[j];
+				batch[used++] = HQ4_GE_VERTEX;
+				for (unsigned j = 0; j < 3; j++)
+					batch[used++] = v[k].xyz[j];
+				continue;
+			}
 			batch[used++] = HQ4_GE_COLOUR4;
 			for (unsigned j = 0; j < 3; j++)
 				batch[used++] = v[k].rgb[j];
@@ -352,13 +377,54 @@ hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
 	    !hq4_ge_emit(st, h, end, __arraycount(end)) ||
 	    !hq4_ge_emit(st, h, reset, __arraycount(reset))))
 		return false;
-	return hq4_ge_idle(st, h);
+	return true;
+}
+
+/*
+ * Coalesce up to four adjacent bands to amortise the scissor commands.
+ * The window mask still clips each rectangle to this depth strip.
+ * Restore the scissor test before the first primitive. The setup has
+ * already selected the identity modelview, so repeating it keeps each
+ * clear an even number of FIFO words without changing the transform.
+ */
+static bool
+hq4_clear_bands(bus_space_tag_t st, bus_space_handle_t h, int origin,
+    unsigned height, const struct hq4_extent *area)
+{
+	const uint32_t on[] = { HQ4_GE_SCISSOR_TEST, 1 };
+	const uint32_t off[] = { HQ4_GE_SCISSOR_TEST, 0 };
+	if (!hq4_ge_emit(st, h, on, 2))
+		return false;
+	for (unsigned row = 0; row < height; row += 4 * HQ4_GE_BAND) {
+		unsigned end = MIN(height, row + 4 * HQ4_GE_BAND);
+		if (origin + (int)(height - row) <= 0 ||
+		    origin + (int)(height - end) >= (int)HQ4_STRIP)
+			continue;
+		unsigned x0 = HQ4_WIDTH, x1 = 0;
+		for (unsigned i = row; i < end; i += HQ4_GE_BAND) {
+			unsigned j = i / HQ4_GE_BAND;
+			x0 = MIN(x0, area[j].left);
+			x1 = MAX(x1, area[j].right);
+		}
+		if (x0 >= x1)
+			continue;
+		/* Inclusive scissor, Y measured from the window bottom. */
+		const uint32_t clear[] = {
+			HQ4_GE_SCISSOR, x0, x1 - x0 - 1,
+			height - end, end - row - 1,
+			HQ4_GE_CLEAR, HQ4_GE_CLEAR_Z, HQ4_GE_IDENTITY,
+		};
+		if (!hq4_ge_emit(st, h, clear, __arraycount(clear)))
+			return false;
+	}
+	return hq4_ge_emit(st, h, off, 2);
 }
 
 static bool
 hq4_ge_strip(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
     const struct hq4_frame *f, const struct hq4_vertex *v,
-    const struct hq4_material *m, const struct hq4_image *images, int origin)
+    const struct hq4_material *m, const struct hq4_image *images, int origin,
+    const struct hq4_extent *area)
 {
 	const unsigned x = f->x;
 	const unsigned low = MAX(0, origin);
@@ -376,12 +442,15 @@ hq4_ge_strip(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
 		HQ4_GE_ONE, HQ4_GE_CLEAR, HQ4_GE_CLEAR_Z,
 	};
 	const uint32_t end[] = { HQ4_GE_END, HQ4_GE_IDENTITY };
-	uint32_t batch[64];
+	uint32_t batch[64] __aligned(8);
 	uint32_t last[3] = { UINT32_MAX, 0, 0 };
 	unsigned used = 0;
 
 	CTASSERT(__arraycount(setup) % 2 == 0);
-	if (!hq4_ge_emit(st, h, setup, __arraycount(setup)))
+	/* Replace just the final colour and depth clears on a warm page. */
+	unsigned n = __arraycount(setup) - (area ? 2 : 0);
+	if (!hq4_ge_emit(st, h, setup, n) ||
+	    (area && !hq4_clear_bands(st, h, origin, f->height, area)))
 		return false;
 	const int32_t min = hq4_bound(-origin - 1, f->height);
 	const int32_t max = hq4_bound(HQ4_STRIP - origin + 1, f->height);
@@ -412,14 +481,16 @@ hq4_ge_strip(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
 		}
 	}
 	return hq4_ge_emit(st, h, batch, used) &&
-	    hq4_ge_emit(st, h, end, __arraycount(end)) && hq4_ge_idle(st, h);
+	    hq4_ge_emit(st, h, end, __arraycount(end));
 }
 
+/* Queue strips in order. The caller waits for the GE before starting
+ * any DMA reads or changing the display pointer. */
 bool
 hq4_ge_draw(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
     const struct hq4_frame *f, const struct hq4_vertex *v,
     const struct hq4_material *m, const struct hq4_image *images,
-    unsigned count)
+    unsigned count, const struct hq4_extent *area)
 {
 	const unsigned bottom = HQ4_HEIGHT - f->y - f->height;
 	int origin = bottom % HQ4_LINES;
@@ -432,7 +503,7 @@ hq4_ge_draw(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
 	}
 	page += bottom / HQ4_LINES * HQ4_TILES;
 	while (origin + (int)f->height > 0) {
-		if (!hq4_ge_strip(st, h, page, f, v, m, images, origin))
+		if (!hq4_ge_strip(st, h, page, f, v, m, images, origin, area))
 			return false;
 		page += HQ4_STRIP / HQ4_LINES * HQ4_TILES;
 		origin -= (int)HQ4_STRIP;
