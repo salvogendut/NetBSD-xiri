@@ -12,6 +12,8 @@
 #define HQ4_GE_STPQ		HQ4_GE_TOKEN(0x08, 4)
 #define HQ4_GE_TEX_ON		HQ4_GE_TOKEN(0x0b, 0)
 #define HQ4_GE_TEX_OFF		HQ4_GE_TOKEN(0x0c, 0)
+#define HQ4_GE_SCISSOR		HQ4_GE_TOKEN(0x39, 4)
+#define HQ4_GE_SCISSOR_TEST	HQ4_GE_TOKEN(0x6e, 1)
 #define HQ4_GE_ZWRITE		HQ4_GE_TOKEN(0x3c, 1)
 #define HQ4_GE_BLEND_FUNC	HQ4_GE_TOKEN(0x3f, 2)
 #define HQ4_GE_BLEND		HQ4_GE_TOKEN(0x65, 1)
@@ -45,6 +47,12 @@ bool hq4_ge_emit(bus_space_tag_t, bus_space_handle_t, const uint32_t *,
     unsigned);
 bool hq4_ge_idle(bus_space_tag_t, bus_space_handle_t);
 
+#define HQ4_GE_BAND		16
+/* Half-open X intervals in window coordinates, one per top-down band. */
+struct hq4_extent {
+	unsigned left, right;
+};
+
 struct hq4_image {
 	struct hq4_texture texture;
 	uint32_t *pixels;
@@ -56,9 +64,10 @@ bool hq4_texture_valid(const struct hq4_texture *, unsigned);
 bool hq4_materials_valid(const struct hq4_frame *, const struct hq4_material *,
     const struct hq4_texture *, unsigned, unsigned *, unsigned *);
 bool hq4_vertices_valid(const struct hq4_vertex *, unsigned);
-bool hq4_ge_layout(struct hq4_image *, unsigned);
+bool hq4_ge_layout(struct hq4_image *, unsigned, const struct hq4_image *);
 bool hq4_ge_draw(bus_space_tag_t, bus_space_handle_t, uint32_t,
     const struct hq4_frame *, const struct hq4_vertex *,
-    const struct hq4_material *, const struct hq4_image *, unsigned);
+    const struct hq4_material *, const struct hq4_image *, unsigned,
+    const struct hq4_extent *);
 
 #endif

@@ -61,6 +61,7 @@ CTASSERT(HQ4_WIDTH % SPAN == 0 && HQ4_WIDTH / SPAN <= 64);
 CTASSERT(HQ4_HEIGHT % BAND == 0 && HQ4_HEIGHT / BAND == 64);
 
 #ifdef IP30_HQ4_RENDER
+CTASSERT(HQ4_GE_BAND == BAND);
 struct hq4_tram {
 	struct hq4_image images[HQ4_SCENE_TEXTURES];
 };
@@ -84,6 +85,8 @@ struct hq4fb_softc {
 	struct hq4_tram *resident;
 	uint64_t changed;
 	unsigned last_x, last_y, last_w, last_h;
+	struct hq4_extent occupied[2][HQ4_HEIGHT / BAND];
+	bool known[2];
 	struct genfb_colormap_callback cmap;
 	bool gamma_set;
 	bool graphics, render, ge_ready, front_b;
@@ -280,6 +283,9 @@ hq4fb_restore(struct hq4fb_softc *sc, const struct hq4_frame *f, uint32_t page)
 	if (sc->last_x != f->x || sc->last_y != f->y ||
 	    sc->last_w != f->width || sc->last_h != f->height)
 		dirty = UINT64_MAX;
+	/* A 2D upload or a new window invalidates both page histories. */
+	if (dirty)
+		sc->known[0] = sc->known[1] = false;
 	hq4_cmd(sc->st, sc->h, IMPACTSR_CMD_DRBPOINTERS, page, false);
 	while (dirty) {
 		unsigned band = ffs64(dirty) - 1;
@@ -352,10 +358,6 @@ hq4fb_pixels(struct hq4fb_softc *sc, const struct hq4_transfer *r)
  * pixel of error is introduced. Include a second pixel at both ends for
  * rasterization rounding. Y runs from the bottom in the GE viewport.
  */
-struct hq4fb_extent {
-	unsigned left, right;
-};
-
 static inline unsigned
 hq4fb_coord(uint32_t bits, unsigned size)
 {
@@ -369,7 +371,7 @@ hq4fb_coord(uint32_t bits, unsigned size)
 
 static void
 hq4fb_extents(const struct hq4_frame *f, const struct hq4_vertex *v,
-    struct hq4fb_extent *bands)
+    struct hq4_extent *bands)
 {
 	const unsigned n = howmany(f->height, BAND);
 	const bool black = (f->clear[0] | f->clear[1] | f->clear[2]) == 0;
@@ -419,27 +421,43 @@ hq4fb_black(struct hq4fb_softc *sc, unsigned x, unsigned y,
 	}
 }
 
+/*
+ * The GE only writes its private video memory. Clear the guaranteed
+ * black parts of the CPU mapping while it finishes the draw.
+ */
+static void
+hq4fb_background(struct hq4fb_softc *sc, const struct hq4_frame *f,
+    const struct hq4_extent *bands)
+{
+	for (unsigned row = 0; row < f->height; row += BAND) {
+		const struct hq4_extent b = bands[row / BAND];
+		const unsigned height = MIN(BAND, f->height - row);
+
+		/* The empty band is represented by (width, 0). */
+		hq4fb_black(sc, f->x, f->y + row, b.left, height);
+		if (b.left < b.right)
+			hq4fb_black(sc, f->x + b.right, f->y + row,
+			    f->width - b.right, height);
+	}
+}
+
 /* Submit the next read before processing the previous one. There is
  * only one outstanding transfer. The two bands never share a cache line.
  */
 static bool
 hq4fb_readback(struct hq4fb_softc *sc, const struct hq4_frame *f,
-    const struct hq4_vertex *v)
+    const struct hq4_extent *bands)
 {
 	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
 	struct hq4_transfer last = { 0 };
 	struct hq4_transfer r = { 0 };
-	struct hq4fb_extent bands[HQ4_HEIGHT / BAND];
 
-	hq4fb_extents(f, v, bands);
 	for (unsigned row = 0; row < f->height; row += BAND) {
-		struct hq4fb_extent b = bands[row / BAND];
+		struct hq4_extent b = bands[row / BAND];
 		r.y = f->y + row;
 		r.height = MIN(BAND, f->height - row);
-		if (b.left >= b.right) {
-			hq4fb_black(sc, f->x, r.y, f->width, r.height);
+		if (b.left >= b.right)
 			continue;
-		}
 		r.x = f->x + b.left;
 		r.width = b.right - b.left;
 		r.stride = r.width * 4;
@@ -449,9 +467,6 @@ hq4fb_readback(struct hq4fb_softc *sc, const struct hq4_frame *f,
 		bus_dmamap_sync(tag, sc->map, HQ4_PAGE + r.start, size,
 		    BUS_DMASYNC_PREREAD);
 		hq4_dma_download(sc->st, sc->h, &r);
-		hq4fb_black(sc, f->x, r.y, b.left, r.height);
-		hq4fb_black(sc, f->x + b.right, r.y, f->width - b.right,
-		    r.height);
 		if (last.height)
 			hq4fb_pixels(sc, &last);
 		if (!hq4_dma_finish(sc->st, sc->h, &sc->dma_stalls.ev_count))
@@ -489,18 +504,48 @@ hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	}
 	if (!hq4fb_ready(sc) || !hq4fb_restore(sc, f, page))
 		goto timeout;
-	if (!hq4_ge_draw(st, h, page, f, v, m, images, count))
+
+	/*
+	 * Keep coverage per physical page. A black frame on this same
+	 * page left every pixel outside its bands black. Clear both the
+	 * previous footprint (erase old pixels) and the incoming one
+	 * (initialise colour and depth before blending or depth tests).
+	 * The full-window path seeds each page after a move or 2D write.
+	 */
+	const unsigned target = sc->front_b;
+	const unsigned n = howmany(f->height, BAND);
+	const bool black = (f->clear[0] | f->clear[1] | f->clear[2]) == 0;
+	const bool partial = black && sc->known[target];
+	struct hq4_extent bands[HQ4_HEIGHT / BAND];
+	struct hq4_extent *last = sc->occupied[target];
+	hq4fb_extents(f, v, bands);
+	if (partial) {
+		for (unsigned i = 0; i < n; i++) {
+			last[i].left = MIN(last[i].left, bands[i].left);
+			last[i].right = MAX(last[i].right, bands[i].right);
+		}
+	}
+	if (!hq4_ge_draw(st, h, page, f, v, m, images, count,
+	    partial ? last : NULL))
+		goto timeout;
+
+	if (black)
+		hq4fb_background(sc, f, bands);
+	if (!hq4_ge_idle(st, h))
 		goto timeout;
 
 	/* Re-establish the desktop's top-down pixel and register state. */
 	hq4_setup(st, h);
 	hq4_cmd(st, h, IMPACTSR_CMD_DRBPOINTERS, page, false);
-	if (!hq4fb_readback(sc, f, v) || !hq4_ge_idle(st, h))
+	if (!hq4fb_readback(sc, f, bands) || !hq4_ge_idle(st, h))
 		goto timeout;
 	/* Switch the display pointer only after the last DMA has finished. */
 	bus_space_write_1(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_INDEX, 0);
 	bus_space_write_4(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_DIB,
 	    0x1c0c8000 | page);
+	sc->known[target] = black;
+	if (black)
+		memcpy(last, bands, n * sizeof(*bands));
 	sc->front_b = !sc->front_b;
 	sc->frames.ev_count++;
 	sc->triangles.ev_count += f->triangles;
@@ -525,23 +570,6 @@ hq4fb_free_images(struct hq4_tram *list)
 			kmem_free(img->pixels, t->width * t->height * 4);
 	}
 	kmem_free(list, sizeof(*list));
-}
-
-/*
- * Only compare kernel snapshots, with the board locked through the flip.
- * Each candidate owns disjoint pages. A slot may be skipped only when
- * every byte and the layout at its destination match the previous frame.
- * The sampler (including the filter) is still programmed at every bind.
- */
-static bool
-hq4fb_resident(const struct hq4_image *img, const struct hq4_image *old)
-{
-	const struct hq4_texture *t = &img->texture;
-
-	return img->pixels && old->pixels && img->page == old->page &&
-	    img->compact == old->compact && t->width == old->texture.width &&
-	    t->height == old->texture.height &&
-	    memcmp(img->pixels, old->pixels, t->width * t->height * 4) == 0;
 }
 
 static int
@@ -609,17 +637,15 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 			error = copyin((const void *)(uintptr_t)t->texels,
 			    images[i].pixels, bytes);
 		}
-		if (!error && images && !hq4_ge_layout(images, count))
-			error = E2BIG;
 	}
 	if (error == 0) {
 		mutex_enter(&sc->lock);
-		if (images && sc->resident) {
-			for (unsigned i = 0; i < count; i++)
-				images[i].resident = hq4fb_resident(&images[i],
-				    &sc->resident->images[i]);
-		}
-		error = hq4fb_present(sc, f, v, m, images, images ? count : 0);
+		if (images && !hq4_ge_layout(images, count,
+		    sc->resident ? sc->resident->images : NULL))
+			error = E2BIG;
+		else
+			error = hq4fb_present(sc, f, v, m, images,
+			    images ? count : 0);
 		if (!error) {
 			struct hq4_tram *old = sc->resident;
 			sc->resident = next;
@@ -794,6 +820,7 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		mutex_enter(&sc->lock);
 		old = sc->resident;
 		sc->resident = NULL;
+		sc->known[0] = sc->known[1] = false;
 		sc->graphics = *(int *)data == WSDISPLAYIO_MODE_DUMBFB;
 		if (!sc->graphics && sc->gamma_set && !sc->stopped) {
 			for (int i = 0; i < 256; i++)
