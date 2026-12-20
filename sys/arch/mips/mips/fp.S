@@ -2253,7 +2253,7 @@ norm_s:
 	srl	AT, v0, 31
 	bne	AT, zero, 1f
 	addu	v1, 1
-2:
+1:
 	.set	at
 #endif	/* __mips == 32 || __mips == 64 */
 /*

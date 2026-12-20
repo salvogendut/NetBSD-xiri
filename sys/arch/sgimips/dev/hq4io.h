@@ -35,6 +35,7 @@ struct hq4_frame {
  * Materials are in triangle order. Texture zero disables sampling; 1..2
  * select a packed, level-zero RGBA8 image (0xRRGGBBAA, t = 0 first).
  * Coordinates are (s/w, t/w, q/w). Filters use repeat on both axes.
+ * Neither dimension may exceed HQ4_MAX_SIDE for this version.
  */
 #define HQ4_MATERIAL_VERSION	2
 #define HQ4_MAX_TEXTURES	2
@@ -46,7 +47,7 @@ struct hq4_frame {
 
 struct hq4_texture {
 	uint64_t texels;
-	uint16_t width, height;	/* powers of two in [2, HQ4_MAX_SIDE] */
+	uint16_t width, height;	/* powers of two, at least 2 */
 	uint32_t filter;
 };
 
@@ -61,6 +62,25 @@ struct hq4_material_frame {
 	struct hq4_texture textures[HQ4_MAX_TEXTURES];
 };
 
+/* Version 3 keeps the material and texel formats. All images must fit
+ * together in four TRAMs, including page padding. A channel with two
+ * identical nibbles can be stored in four bits without any loss.
+ * The kernel chooses the representation and assigns all pages.
+ */
+#define HQ4_SCENE_VERSION	3
+#define HQ4_SCENE_TRIANGLES	32768
+#define HQ4_SCENE_TEXTURES	32
+#define HQ4_SCENE_SIDE		1024
+#define HQ4_IMAGE_TEXELS	(128 * 1024)
+#define HQ4_SCENE_TEXELS	(2 * 1024 * 1024)
+
+struct hq4_scene {
+	struct hq4_frame frame;
+	uint64_t materials;
+	struct hq4_texture textures[HQ4_SCENE_TEXTURES];
+};
+
+#define HQ4IO_SCENE		_IOW('W', 242, struct hq4_scene)
 #define HQ4IO_MATERIALS	_IOW('W', 241, struct hq4_material_frame)
 #define HQ4IO_PRESENT	_IOW('W', 240, struct hq4_frame)
 

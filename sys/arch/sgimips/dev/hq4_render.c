@@ -4,19 +4,18 @@
 #include <sys/systm.h>
 #include "hq4_pio.h"
 #include "hq4_gl.h"
-#include "hq4io.h"
 
 CTASSERT(sizeof(struct hq4_frame) == 48);
 CTASSERT(sizeof(struct hq4_vertex) == 24);
 
 bool
-hq4_frame_valid(const struct hq4_frame *f, bool extended)
+hq4_frame_valid(const struct hq4_frame *f, unsigned expected)
 {
-	const unsigned expected = extended ?
-	    HQ4_MATERIAL_VERSION : HQ4_FRAME_VERSION;
+	const unsigned limit = expected == HQ4_SCENE_VERSION ?
+	    HQ4_SCENE_TRIANGLES : HQ4_MAX_TRIANGLES;
 
 	if (f->version != expected || f->triangles == 0 ||
-	    f->triangles > HQ4_MAX_TRIANGLES ||
+	    f->triangles > limit ||
 	    (f->depth != HQ4_DEPTH_LESS && f->depth != HQ4_DEPTH_LEQUAL) ||
 	    f->x >= HQ4_WIDTH || f->y >= HQ4_HEIGHT ||
 	    f->width == 0 || f->width > HQ4_WIDTH - f->x ||
@@ -44,14 +43,20 @@ hq4_vertices_valid(const struct hq4_vertex *v, unsigned n)
 CTASSERT(sizeof(struct hq4_material_frame) == 88);
 CTASSERT(sizeof(struct hq4_material) == 56);
 CTASSERT(sizeof(struct hq4_texture) == 16);
+CTASSERT(sizeof(struct hq4_scene) == 568);
+CTASSERT(HQ4_SCENE_TEXTURES <= 32);
 
 bool
-hq4_texture_valid(const struct hq4_texture *t)
+hq4_texture_valid(const struct hq4_texture *t, unsigned abi)
 {
+	const unsigned side = abi == HQ4_SCENE_VERSION ?
+	    HQ4_SCENE_SIDE : HQ4_MAX_SIDE;
+
 	if (!t->texels)
 		return !t->width && !t->height && !t->filter;
-	return t->width >= 2 && t->width <= HQ4_MAX_SIDE &&
-	    t->height >= 2 && t->height <= HQ4_MAX_SIDE &&
+	return t->width >= 2 && t->width <= side &&
+	    t->height >= 2 && t->height <= side &&
+	    t->width * t->height <= HQ4_IMAGE_TEXELS &&
 	    powerof2(t->width) && powerof2(t->height) &&
 	    t->filter <= HQ4_FILTER_LINEAR;
 }
@@ -60,14 +65,15 @@ hq4_texture_valid(const struct hq4_texture *t)
  * +/-2^16 and the projective divisor in [2^-16, 2^16]. Unsigned bit
  * comparisons also reject nonfinite inputs without using the FPU. */
 bool
-hq4_materials_valid(const struct hq4_material_frame *p,
-    const struct hq4_material *m, unsigned *blended, unsigned *textured)
+hq4_materials_valid(const struct hq4_frame *f, const struct hq4_material *m,
+    const struct hq4_texture *textures, unsigned count, unsigned *blended,
+    unsigned *textured)
 {
 	unsigned used = 0;
 
-	for (unsigned i = 0; i < p->frame.triangles; i++, m++) {
+	for (unsigned i = 0; i < f->triangles; i++, m++) {
 		if ((m->flags & ~(HQ4_KEEP_Z | HQ4_SRC_ALPHA)) != 0 ||
-		    m->texture > HQ4_MAX_TEXTURES)
+		    m->texture > count)
 			return false;
 		if (m->flags & HQ4_SRC_ALPHA)
 			(*blended)++;
@@ -86,22 +92,54 @@ hq4_materials_valid(const struct hq4_material_frame *p,
 				return false;
 		}
 	}
-	for (unsigned i = 0; i < HQ4_MAX_TEXTURES; i++)
-		if (((used & __BIT(i)) != 0) != (p->textures[i].texels != 0))
+	for (unsigned i = 0; i < count; i++)
+		if (((used & __BIT(i)) != 0) != (textures[i].texels != 0))
 			return false;
 	return true;
 }
 
-/* A four-TRAM page is 16 KiB. Reserve 16 pages per texture. The GE
- * shadow command takes a padded list of (register, value, shadow).
+/*
+ * The four TRAMs have 256 pages of 16 KiB. Plan the entire frame on
+ * private copies before touching the board. TL_MODE can store RGBA4
+ * instead of RGBA8 when widening every high nibble reproduces the byte.
+ * This also handles fully opaque RGB4 texels with no format hint.
+ */
+static bool
+hq4_rgba4(const uint32_t *pixels, unsigned n)
+{
+	for (unsigned i = 0; i < n; i++) {
+		const uint32_t v = pixels[i];
+		if ((v ^ (v >> 4)) & 0x0f0f0f0f)
+			return false;
+	}
+	return true;
+}
+
+bool
+hq4_ge_layout(struct hq4_image *images, unsigned count)
+{
+	unsigned page = 0;
+
+	for (unsigned i = 0; i < count; i++) {
+		struct hq4_image *img = &images[i];
+		if (!img->pixels)
+			continue;
+		const struct hq4_texture *t = &img->texture;
+		const unsigned n = t->width * t->height;
+		img->compact = count > HQ4_MAX_TEXTURES &&
+		    hq4_rgba4(img->pixels, n);
+		img->page = page;
+		page += howmany(n * (img->compact ? 2 : 4), 16384);
+	}
+	return page <= 256;
+}
+
+/* The GE shadow command takes a padded list of (register, value, shadow).
  * All register numbers, layouts and load destinations are driver-owned. */
-#define TRAM_PAGE(i)	((i) * 16)
 #define SHADOW(r, v)	(r), (v), 0x200 + (r)
 #define REG1(r, v)	HQ4_GE_SHADOW, 1, 4, HQ4_GE_PIXELS(4), \
 			SHADOW(r, v), 0x189
 #define REG3		HQ4_GE_SHADOW, 3, 10, HQ4_GE_PIXELS(10)
-CTASSERT(HQ4_MAX_SIDE * HQ4_MAX_SIDE * 4 <= TRAM_PAGE(1) * 16384);
-CTASSERT(TRAM_PAGE(HQ4_MAX_TEXTURES) <= 256);
 
 static unsigned
 hq4_size(const struct hq4_texture *t)
@@ -110,22 +148,24 @@ hq4_size(const struct hq4_texture *t)
 }
 
 static bool
-hq4_ge_upload(bus_space_tag_t st, bus_space_handle_t h, unsigned index,
-    const struct hq4_texture *t, const uint32_t *texels)
+hq4_ge_upload(bus_space_tag_t st, bus_space_handle_t h,
+    const struct hq4_image *img)
 {
+	const struct hq4_texture *t = &img->texture;
 	const uint32_t w = t->width, height = t->height;
 	const uint32_t load[] = {
 		HQ4_GE_IDENTITY, HQ4_GE_TEX_OFF,
 		REG3, SHADOW(0x1a0, 0), SHADOW(0x18b, 0),
 		SHADOW(0x111, 0x40858), 0x189,
-		REG1(0x1a1, 0x34e26), REG1(0x1a2, hq4_size(t) << 4),
+		REG1(0x1a1, img->compact ? 0x34e06 : 0x34e26),
+		REG1(0x1a2, hq4_size(t) << 4),
 		HQ4_GE_SAVE_RSS, UINT32_MAX, 0x01400000, 0, 0, 3,
 		/* HQ4 transfer bounds, destination and element size. These
 		 * GE state blocks are 0x8c words above their HQ3 addresses. */
 		HQ4_GE_TOKEN(0xcd, 13), 1, 1, 0x14, 0xe34, 0, 2, 5,
 		0, 0, w, height, (height << 16) | w, 0,
 		HQ4_GE_TOKEN(0xcd, 14), 1, 2, 0x18, 0xe3d, 0, 2, 6,
-		w, 0, 0, TRAM_PAGE(index), 0, 0, 0,
+		w, 0, 0, img->page, 0, 0, 0,
 		HQ4_GE_TOKEN(0xcd, 14), 1, 2, 0x18, 0xe43, 0, 2, 6,
 		0, 0, 0, 0, 1, 0, 0,
 		HQ4_GE_TOKEN(0x8d, 8), w * height, 0, 0, 1, 0, 1,
@@ -134,21 +174,24 @@ hq4_ge_upload(bus_space_tag_t st, bus_space_handle_t h, unsigned index,
 	const uint32_t end[] = { HQ4_GE_RESTORE_RSS, HQ4_GE_IDENTITY };
 	CTASSERT(__arraycount(load) % 2 == 0);
 	return hq4_ge_emit(st, h, load, __arraycount(load)) &&
-	    hq4_ge_emit(st, h, texels, w * height) &&
+	    hq4_ge_emit(st, h, img->pixels, w * height) &&
 	    hq4_ge_emit(st, h, end, __arraycount(end));
 }
 
 static bool
-hq4_ge_bind(bus_space_tag_t st, bus_space_handle_t h, unsigned index,
-    const struct hq4_texture *t)
+hq4_ge_bind(bus_space_tag_t st, bus_space_handle_t h,
+    const struct hq4_image *img)
 {
+	const struct hq4_texture *t = &img->texture;
+	const uint32_t depth = img->compact ? 0 : 4;
 	const uint32_t size = hq4_size(t);
 	const uint32_t bind[] = {
 		HQ4_GE_TEX_ON,
-		REG1(0x180, 0x10004 | (t->filter == HQ4_FILTER_LINEAR ? 0x180 : 0)),
+		REG1(0x180, 0x10000 | depth |
+		    (t->filter == HQ4_FILTER_LINEAR ? 0x180 : 0)),
 		REG1(0x111, 0x40859),	/* modulate RGBA */
 		REG3, SHADOW(0x184, 0), SHADOW(0x185, 0), SHADOW(0x190, 0), 0x189,
-		HQ4_GE_SHADOW_IDX, 0xbc6, 0xbc7, 0x191, TRAM_PAGE(index),
+		HQ4_GE_SHADOW_IDX, 0xbc6, 0xbc7, 0x191, img->page,
 		REG3, SHADOW(0x181, size | (size << 8)), SHADOW(0x183, 1),
 		SHADOW(0x18c, 0x8004), 0x189,
 	};
@@ -208,44 +251,79 @@ hq4_in_strip(const struct hq4_vertex *v, int32_t min, int32_t max)
 	    hq4_ykey(v + 2) > max));
 }
 
+/* A repeated position alone is insufficient. A seam can change the
+ * colour, alpha or projective texture coordinates on either vertex. */
+static inline bool
+hq4_same_vertex(const struct hq4_vertex *a, const struct hq4_material *ma,
+    unsigned i, const struct hq4_vertex *b, const struct hq4_material *mb,
+    unsigned j)
+{
+	return ma->alpha[i] == mb->alpha[j] &&
+	    memcmp(a + i, b + j, sizeof(*a)) == 0 &&
+	    memcmp(ma->stq[i], mb->stq[j], sizeof(ma->stq[i])) == 0;
+}
+
 /* Keep primitive order. Each vertex is a whole number of FIFO pairs:
  * RGBA + XYZW(1), or RGBA + STPQ + XYZ. Change state outside begin/end
  * and put the GE back in its opaque state before the next clear. */
 static bool
 hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
     const struct hq4_frame *f, const struct hq4_vertex *v,
-    const struct hq4_material *m, const struct hq4_texture *textures,
+    const struct hq4_material *m, const struct hq4_image *images,
     int32_t min, int32_t max)
 {
-	const uint32_t end[] = { HQ4_GE_END, HQ4_GE_TEX_OFF };
+	uint32_t end[] = { HQ4_GE_END, HQ4_GE_TEX_OFF };
 	const uint32_t reset[] = { HQ4_GE_BLEND, 0, HQ4_GE_ZWRITE, 1 };
 	uint32_t batch[64];
 	unsigned used = 0;
 	const struct hq4_material *last = NULL;
+	const struct hq4_vertex *prev = NULL;
+	bool odd = true;
 
 	for (unsigned i = 0; i < f->triangles; i++, v += 3, m++) {
 		if (!hq4_in_strip(v, min, max))
 			continue;
+		unsigned first = 0;
 		if (last == NULL || m->flags != last->flags ||
 		    m->texture != last->texture) {
 			const uint32_t begin[] = {
 				HQ4_GE_BLEND_FUNC, 0x302, 0x303, /* src alpha, 1-a */
 				HQ4_GE_BLEND, !!(m->flags & HQ4_SRC_ALPHA),
 				HQ4_GE_ZWRITE, !(m->flags & HQ4_KEEP_Z),
-				HQ4_GE_TRIANGLES,
+				m->texture ? HQ4_GE_TSTRIP : HQ4_GE_TRIANGLES,
 			};
 			if (last && (!hq4_ge_emit(st, h, batch, used) ||
 			    !hq4_ge_emit(st, h, end, __arraycount(end))))
 				return false;
 			used = 0;
-			if (m->texture && !hq4_ge_bind(st, h, m->texture - 1,
-			    &textures[m->texture - 1]))
+			if (m->texture && !hq4_ge_bind(st, h,
+			    &images[m->texture - 1]))
 				return false;
 			if (!hq4_ge_emit(st, h, begin, __arraycount(begin)))
 				return false;
-			last = m;
+			end[0] = m->texture ? HQ4_GE_END_TSTRIP : HQ4_GE_END;
+			odd = true;
+		} else if (m->texture) {
+			/* A strip retains the last two vertices. The GE reverses
+			 * them on odd triangles. Restart on any difference. */
+			if (hq4_same_vertex(v, m, 0, prev, last, odd ? 2 : 0) &&
+			    hq4_same_vertex(v, m, 1, prev, last, odd ? 1 : 2)) {
+				first = 2;
+				odd = !odd;
+			} else {
+				if (used + 2 > __arraycount(batch)) {
+					if (!hq4_ge_emit(st, h, batch, used))
+						return false;
+					used = 0;
+				}
+				batch[used++] = HQ4_GE_END_TSTRIP;
+				batch[used++] = HQ4_GE_TSTRIP;
+				odd = true;
+			}
 		}
-		for (unsigned k = 0; k < 3; k++) {
+		last = m;
+		prev = v;
+		for (unsigned k = first; k < 3; k++) {
 			if (used + 14 > __arraycount(batch)) {
 				if (!hq4_ge_emit(st, h, batch, used))
 					return false;
@@ -280,7 +358,7 @@ hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
 static bool
 hq4_ge_strip(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
     const struct hq4_frame *f, const struct hq4_vertex *v,
-    const struct hq4_material *m, const struct hq4_texture *textures, int origin)
+    const struct hq4_material *m, const struct hq4_image *images, int origin)
 {
 	const unsigned x = f->x;
 	const unsigned low = MAX(0, origin);
@@ -308,7 +386,7 @@ hq4_ge_strip(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
 	const int32_t min = hq4_bound(-origin - 1, f->height);
 	const int32_t max = hq4_bound(HQ4_STRIP - origin + 1, f->height);
 	if (m)
-		return hq4_ge_materials(st, h, f, v, m, textures, min, max);
+		return hq4_ge_materials(st, h, f, v, m, images, min, max);
 	const uint32_t begin[] = { HQ4_GE_IDENTITY, HQ4_GE_TRIANGLES };
 	if (!hq4_ge_emit(st, h, begin, __arraycount(begin)))
 		return false;
@@ -340,23 +418,21 @@ hq4_ge_strip(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
 bool
 hq4_ge_draw(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
     const struct hq4_frame *f, const struct hq4_vertex *v,
-    const struct hq4_material *m, const struct hq4_texture *textures,
-    uint32_t *const *texels)
+    const struct hq4_material *m, const struct hq4_image *images,
+    unsigned count)
 {
 	const unsigned bottom = HQ4_HEIGHT - f->y - f->height;
 	int origin = bottom % HQ4_LINES;
 
-	/* Load once per frame. All strips share the same texture RAM. */
-	if (textures) {
-		for (unsigned i = 0; i < HQ4_MAX_TEXTURES; i++) {
-			if (texels[i] && !hq4_ge_upload(st, h, i, &textures[i],
-			    texels[i]))
-				return false;
-		}
+	/* Load changed images once. All strips share the same texture RAM. */
+	for (unsigned i = 0; i < count; i++) {
+		if (images[i].pixels && !images[i].resident &&
+		    !hq4_ge_upload(st, h, &images[i]))
+			return false;
 	}
 	page += bottom / HQ4_LINES * HQ4_TILES;
 	while (origin + (int)f->height > 0) {
-		if (!hq4_ge_strip(st, h, page, f, v, m, textures, origin))
+		if (!hq4_ge_strip(st, h, page, f, v, m, images, origin))
 			return false;
 		page += HQ4_STRIP / HQ4_LINES * HQ4_TILES;
 		origin -= (int)HQ4_STRIP;

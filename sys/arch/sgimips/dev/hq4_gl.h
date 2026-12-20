@@ -2,6 +2,8 @@
 #ifndef _IP30_HQ4_GL_H_
 #define _IP30_HQ4_GL_H_
 
+#include "hq4io.h"
+
 #define HQ4_GE_TOKEN(t, n)	(((t) << 8) | (4 * (n)))
 #define HQ4_GE_VERTEX		HQ4_GE_TOKEN(0x00, 3)
 #define HQ4_GE_VERTEX4		HQ4_GE_TOKEN(0x00, 4)
@@ -20,6 +22,8 @@
 #define HQ4_GE_PIXELS(n)	(0x80000000U | ((n) * 4))
 #define HQ4_GE_CLEAR		HQ4_GE_TOKEN(0x15, 0)
 #define HQ4_GE_TRIANGLES	HQ4_GE_TOKEN(0x1a, 0)
+#define HQ4_GE_TSTRIP		HQ4_GE_TOKEN(0x1b, 0)
+#define HQ4_GE_END_TSTRIP	HQ4_GE_TOKEN(0x25, 0)
 #define HQ4_GE_END		HQ4_GE_TOKEN(0x24, 0)
 #define HQ4_GE_MATRIX		HQ4_GE_TOKEN(0x2a, 1)
 #define HQ4_GE_IDENTITY		HQ4_GE_TOKEN(0x2c, 0)
@@ -41,19 +45,20 @@ bool hq4_ge_emit(bus_space_tag_t, bus_space_handle_t, const uint32_t *,
     unsigned);
 bool hq4_ge_idle(bus_space_tag_t, bus_space_handle_t);
 
-struct hq4_vertex;
-struct hq4_frame;
-struct hq4_material_frame;
-struct hq4_material;
-struct hq4_texture;
-bool hq4_frame_valid(const struct hq4_frame *, bool);
-bool hq4_texture_valid(const struct hq4_texture *);
-bool hq4_materials_valid(const struct hq4_material_frame *,
-    const struct hq4_material *, unsigned *, unsigned *);
+struct hq4_image {
+	struct hq4_texture texture;
+	uint32_t *pixels;
+	unsigned page;
+	bool compact, resident;
+};
+bool hq4_frame_valid(const struct hq4_frame *, unsigned);
+bool hq4_texture_valid(const struct hq4_texture *, unsigned);
+bool hq4_materials_valid(const struct hq4_frame *, const struct hq4_material *,
+    const struct hq4_texture *, unsigned, unsigned *, unsigned *);
 bool hq4_vertices_valid(const struct hq4_vertex *, unsigned);
+bool hq4_ge_layout(struct hq4_image *, unsigned);
 bool hq4_ge_draw(bus_space_tag_t, bus_space_handle_t, uint32_t,
     const struct hq4_frame *, const struct hq4_vertex *,
-    const struct hq4_material *, const struct hq4_texture *,
-    uint32_t *const *);
+    const struct hq4_material *, const struct hq4_image *, unsigned);
 
 #endif
