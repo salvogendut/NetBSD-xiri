@@ -1219,6 +1219,24 @@ uses its fallback; preference backup rename (1114) remains unimplemented.
 See Xiri docs/results/2026-11-03-irix-gimp.md for resource and UI evidence.
 
 
+## Local stream buffers (2026-12-21)
+
+Both IRIX 6.5.22f and 6.5.30f start a fresh socket(1,2,0) with 131072 bytes
+in each direction. The IRIX socket handler requests those reservations
+before publishing the descriptor. Native socket limits still apply. If
+one request fails, that direction keeps its native reservation. This
+change leaves native NetBSD clients, system settings, socketpair and TCP
+defaults alone.
+
+The IRIX SOL_SOCKET (0xffff) options SO_SNDBUF (0x1001) and SO_RCVBUF
+(0x1002) take a signed 32-bit byte count on both o32 and n32. Read back
+the native value directly. Only SO_ERROR (0x1007) maps an errno. The
+Xiri lab/irix-browser-network buf-o32 and buf-n32 probes check these
+defaults and set each buffer to 8192, 65536 and 131072 bytes on both
+local and TCP streams. The unconnected TCP control starts at 61440 bytes
+on the two IRIX machines and 32768 on the XiriBSD Octane. The companion
+so-o32 and so-n32 probes check the existing pending-error behavior.
+
 ## GNOME pathname stream sockets (2026-11-04)
 
 The catalog's busy gedit startup is an ORBit Unix-listener loop: repeated
@@ -1229,17 +1247,16 @@ The module now accepts AF_UNIX/SOCK_STREAM/protocol 0 and implements bind
 The adapters convert the foreign 16-bit address family to native length/
 family fields; IRIX SOCK_STREAM=2 maps to native SOCK_STREAM=1. Native
 socket operations retain ownership of credentials and filesystem access.
-Legacy sendmsg/recvmsg also accept data-only Unix streams.
-
-This is a bounded addition, not the complete IRIX socket ABI. Datagram Unix
-sockets, socketpair and descriptor passing remain unsupported. Local recvmsg
-rejects name/rights outputs, and accept is currently limited to AF_LOCAL.
-Address inputs are bounded to 2..110 bytes. Empty paths fail; paths too long
-for native sun_path are rejected without truncation. This native field is
-four bytes smaller than IRIX's. Name outputs report their full length even
-when truncated; original IRIX's zero-length unnamed getsockname and 16-byte
-unnamed accept outputs are preserved. Additional accept output-fault cases,
-Connected Unix-stream SIOCNREAD is covered above. Broader concurrency remains unqualified.
+The module also supports Unix stream socketpair and the one-descriptor
+legacy sendmsg/recvmsg protocol used by GNOME. Local recvmsg rejects name
+outputs. Datagram Unix sockets remain unsupported. Accept is limited to
+AF_LOCAL. Address inputs are bounded to 2..110 bytes. Empty paths fail
+and paths too long for native sun_path are rejected without truncation.
+This native field is four bytes smaller than IRIX's. Name outputs report
+their full length even when truncated. The module preserves original
+IRIX's zero-length unnamed getsockname and 16-byte unnamed accept outputs.
+Connected Unix-stream SIOCNREAD is covered above. Additional accept
+output-fault cases and broader concurrency remain unqualified.
 
 Independent o32/n32 direct/indirect fixtures produce 136 NetBSD observations
 under root and UID/GID 1234, compared with 68 original IRIX 6.5.22m captures.
