@@ -112,8 +112,19 @@ layouts keep the synchronous path. Extending this to other kernels
 requires serialization across the return from d_mmap and the device
 pager's installation of the translation.
 
+While a window has pending bands, the 2D worker can avoid comparing
+two 5 MiB buffers ten times a second. It compares all bands on entry.
+On subsequent passes it checks the VM modify bits for every page in
+each band. Clearing those bits before comparison catches later stores
+through any user alias. A changed band still goes through the usual
+span comparison, merge and upload. Downloads and clears through the
+wired kernel mapping write both copies together. Changing display
+mode resets tracking. Console output and synchronous presentation
+keep the full scan.
+
 In vmstat -ev, GE deferred counts accepted on-demand frames and GE
-superseded counts pending bands replaced without a download. GE
+superseded counts pending bands replaced without a download. GE skipped
+counts 16-row comparisons avoided across the entire screen. GE
 downloads counts completed device reads on both paths. GE faults counts
 bands resolved by d_mmap, including mapping validation. These are driver
 events. Use IRIS mgras stats to count host GPU synchronization.
@@ -153,6 +164,8 @@ IMPACT it adds two blended and zero textured triangles. The stock
 renderer and both boards must give identical GL colour and Z readback.
 The native test also checks two writable aliases, a single-pixel first
 write, moving an unread window and a final unread swap at console return.
+Check repeated stores through both aliases on the displayed surface
+before hashing the mapping. Reading it can resolve all pending bands.
 Thirty replacements of an unread 896 by 696 window at y=0 must supersede
 at least 1320 bands.
 

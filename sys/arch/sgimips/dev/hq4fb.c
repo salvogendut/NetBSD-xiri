@@ -83,7 +83,7 @@ struct hq4fb_softc {
 #ifdef IP30_HQ4_RENDER
 	struct evcnt frames, triangles, blended, textured;
 	struct evcnt lit, retained, loads, reused;
-	struct evcnt deferred, superseded, downloads, faults;
+	struct evcnt deferred, superseded, skipped, downloads, faults;
 	struct wsdisplay_curpos cursor_pos, cursor_hot;
 	struct evcnt cursor_moves;
 	bool tram;
@@ -98,7 +98,7 @@ struct hq4fb_softc {
 	bool known[2];
 	struct genfb_colormap_callback cmap;
 	bool gamma_set;
-	bool graphics, render, ge_ready, front_b;
+	bool graphics, render, ge_ready, front_b, track_writes;
 #endif
 	kmutex_t lock;
 	bool stopped;
@@ -848,6 +848,26 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	kmem_free(v, size);
 	return error;
 }
+
+/*
+ * The genfb allocation is wired. Clear the modify bits for all user
+ * mappings before comparing the band, so a later store through any
+ * alias will be noticed. A pending frame implies whole pages per band
+ * on a non-preemptible uniprocessor (see hq4fb_defer). In graphics
+ * mode our own stores through the kernel mapping update both copies.
+ */
+static bool
+hq4fb_modified(struct hq4fb_softc *sc, unsigned y)
+{
+	const vaddr_t start = (vaddr_t)sc->pixels + y * ROW_BYTES;
+	bool dirty = false;
+
+	for (unsigned i = 0; i < BAND_BYTES; i += PAGE_SIZE) {
+		if (pmap_clear_modify(uvm_pageratop(start + i)))
+			dirty = true;
+	}
+	return dirty;
+}
 #endif
 
 static bool
@@ -935,6 +955,7 @@ hq4fb_update(void *arg)
 	COUNT(reused, "GE reused");
 	COUNT(deferred, "GE deferred");
 	COUNT(superseded, "GE superseded");
+	COUNT(skipped, "GE skipped");
 	COUNT(downloads, "GE downloads");
 	COUNT(faults, "GE faults");
 	COUNT(cursor_moves, "VC3 moves");
@@ -954,6 +975,14 @@ hq4fb_update(void *arg)
 	for (;;) {
 		mutex_enter(&sc->lock);
 		for (unsigned y = 0; !sc->stopped && y < HQ4_HEIGHT; y += BAND) {
+#ifdef IP30_HQ4_RENDER
+			/* Compare every band at least once after console I/O. */
+			if (sc->track_writes && sc->pending != 0 &&
+			    !hq4fb_modified(sc, y)) {
+				sc->skipped.ev_count++;
+				continue;
+			}
+#endif
 			if (!hq4fb_band(sc, y)) {
 				/* Never reuse a possibly active DMA buffer. */
 				aprint_error_dev(sc->gen.sc_dev,
@@ -961,6 +990,9 @@ hq4fb_update(void *arg)
 				sc->stopped = true;
 			}
 		}
+#ifdef IP30_HQ4_RENDER
+		sc->track_writes = sc->graphics && sc->pending != 0;
+#endif
 		bool stopped = sc->stopped;
 		mutex_exit(&sc->lock);
 		if (stopped)
@@ -1128,6 +1160,7 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		old = sc->resident;
 		sc->resident = NULL;
 		sc->known[0] = sc->known[1] = false;
+		sc->track_writes = false;
 		sc->graphics = *(int *)data == WSDISPLAYIO_MODE_DUMBFB;
 		if (!sc->graphics && !sc->stopped)
 			hq4fb_vc3(sc, HQ4_VC3_CURSOR, 1);
