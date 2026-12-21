@@ -84,6 +84,8 @@ struct hq4fb_softc {
 	struct evcnt frames, triangles, blended, textured;
 	struct evcnt lit, retained, loads, reused;
 	struct evcnt deferred, superseded, downloads, faults;
+	struct wsdisplay_curpos cursor_pos, cursor_hot;
+	struct evcnt cursor_moves;
 	bool tram;
 	struct hq4_tram *resident;
 	uint64_t generation;
@@ -638,7 +640,7 @@ hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
 		goto timeout;
 
 	/* Re-establish the desktop's top-down pixel and register state. */
-	hq4_setup(st, h);
+	hq4_raster_setup(st, h);
 	hq4_cmd(st, h, IMPACTSR_CMD_DRBPOINTERS, page, false);
 	if (!defer || !hq4fb_defer(sc, f)) {
 		if (black && defer)
@@ -935,6 +937,7 @@ hq4fb_update(void *arg)
 	COUNT(superseded, "GE superseded");
 	COUNT(downloads, "GE downloads");
 	COUNT(faults, "GE faults");
+	COUNT(cursor_moves, "VC3 moves");
 #endif
 #undef COUNT
 #ifdef IMPACT_DMA
@@ -995,6 +998,119 @@ hq4fb_setcolor(void *cookie, int idx, int r, int g, int b)
 	}
 	mutex_exit(&sc->lock);
 }
+
+/* The IRIS VC3 display engine composites two 32x32 bit planes after
+ * buffer selection. Leave the firmware's WID tables alone and put
+ * the glyph in the last 128 words of the 32K-word VC3 SRAM. */
+#define	HQ4_CURSOR_SIZE		32
+#define	HQ4_CURSOR_ADDR		0x7f80
+#define	HQ4_VC3_GLYPH		0x01
+#define	HQ4_VC3_X		0x02
+#define	HQ4_VC3_Y		0x03
+#define	HQ4_VC3_ADDRESS		0x07
+#define	HQ4_VC3_CURSOR		0x1d
+#define	HQ4_CMAP_ADDR		0x070c10
+#define	HQ4_CMAP_RGB		0x070d18
+
+static void
+hq4fb_vc3(struct hq4fb_softc *sc, unsigned reg, uint16_t val)
+{
+	KASSERT(mutex_owned(&sc->lock));
+	bus_space_write_4(sc->st, sc->h,
+	    IMPACTSR_VC3_BASE + IMPACTSR_VC3_INDEXDATA, reg << 24 | val << 8);
+}
+
+static int
+hq4fb_cursor(struct hq4fb_softc *sc, const struct wsdisplay_cursor *c,
+    int flag, struct lwp *l)
+{
+	const unsigned which = c->which;
+	const struct wsdisplay_cmap *cm = &c->cmap;
+	uint8_t red[2], green[2], blue[2];
+	uint8_t image[128], mask[128];
+	int error;
+
+	if (!(flag & FWRITE))
+		return EBADF;
+	error = kauth_authorize_generic(l->l_cred, KAUTH_GENERIC_ISSUSER, NULL);
+	if (error)
+		return error;
+	if (which & ~WSDISPLAY_CURSOR_DOALL)
+		return EINVAL;
+	if ((which & WSDISPLAY_CURSOR_DOHOT) &&
+	    (c->hot.x >= HQ4_CURSOR_SIZE || c->hot.y >= HQ4_CURSOR_SIZE))
+		return EINVAL;
+	if ((which & WSDISPLAY_CURSOR_DOPOS) &&
+	    (c->pos.x >= HQ4_WIDTH || c->pos.y >= HQ4_HEIGHT))
+		return EINVAL;
+	/* Copy and validate every component before touching the board. */
+	if (which & WSDISPLAY_CURSOR_DOCMAP) {
+		if (cm->index > 2 || cm->count > 2 - cm->index)
+			return EINVAL;
+		if (cm->count && (copyin(cm->red, red, cm->count) ||
+		    copyin(cm->green, green, cm->count) ||
+		    copyin(cm->blue, blue, cm->count)))
+			return EFAULT;
+	}
+	if (which & WSDISPLAY_CURSOR_DOSHAPE) {
+		if (c->size.x != HQ4_CURSOR_SIZE || c->size.y != HQ4_CURSOR_SIZE)
+			return EINVAL;
+		if (copyin(c->image, image, sizeof(image)) ||
+		    copyin(c->mask, mask, sizeof(mask)))
+			return EFAULT;
+	}
+	mutex_enter(&sc->lock);
+	if (!sc->graphics || sc->stopped) {
+		mutex_exit(&sc->lock);
+		return EBUSY;
+	}
+	if (which & WSDISPLAY_CURSOR_DOSHAPE) {
+		hq4fb_vc3(sc, HQ4_VC3_ADDRESS, HQ4_CURSOR_ADDR);
+		/* wsfb supplies the left pixel in bit zero of each byte.
+		 * VC3 wants bit 15 first. Index 0 is transparent, 1 is the
+		 * background and 2 is the foreground. */
+		for (unsigned p = 0; p < 2; p++) {
+			for (unsigned i = 0; i < sizeof(image); i += 2) {
+				unsigned word = 0;
+				for (unsigned j = 0; j < 16; j++) {
+					unsigned n = i + j / 8;
+					unsigned b = p ? image[n] : ~image[n];
+					word = word << 1 |
+					    ((mask[n] & b) >> (j % 8) & 1);
+				}
+				bus_space_write_2(sc->st, sc->h,
+				    IMPACTSR_VC3_BASE + IMPACTSR_VC3_RAM, word);
+			}
+		}
+		hq4fb_vc3(sc, HQ4_VC3_GLYPH, HQ4_CURSOR_ADDR);
+	}
+	if ((which & WSDISPLAY_CURSOR_DOCMAP) && cm->count) {
+		/* XMAP's cursor base is in units of four palette entries.
+		 * Address both CMAPs together, low byte first. */
+		bus_space_write_1(sc->st, sc->h,
+		    IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_INDEX, 0);
+		uint32_t cfg = bus_space_read_4(sc->st, sc->h,
+		    IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_CONFIG);
+		unsigned index = 4 * (cfg & 0x7ff) + 1 + cm->index;
+		bus_space_write_2(sc->st, sc->h, HQ4_CMAP_ADDR, bswap16(index));
+		for (unsigned i = 0; i < cm->count; i++)
+			bus_space_write_4(sc->st, sc->h, HQ4_CMAP_RGB,
+			    (uint32_t)red[i] << 24 | green[i] << 16 | blue[i] << 8);
+	}
+	if (which & WSDISPLAY_CURSOR_DOHOT)
+		sc->cursor_hot = c->hot;
+	if (which & WSDISPLAY_CURSOR_DOPOS)
+		sc->cursor_pos = c->pos;
+	if (which & (WSDISPLAY_CURSOR_DOHOT | WSDISPLAY_CURSOR_DOPOS)) {
+		hq4fb_vc3(sc, HQ4_VC3_X, sc->cursor_pos.x + 31 - sc->cursor_hot.x);
+		hq4fb_vc3(sc, HQ4_VC3_Y, sc->cursor_pos.y + 31 - sc->cursor_hot.y);
+		sc->cursor_moves.ev_count++;
+	}
+	if (which & WSDISPLAY_CURSOR_DOCUR)
+		hq4fb_vc3(sc, HQ4_VC3_CURSOR, c->enable ? 3 : 1);
+	mutex_exit(&sc->lock);
+	return 0;
+}
 #endif
 
 static int
@@ -1013,6 +1129,8 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		sc->resident = NULL;
 		sc->known[0] = sc->known[1] = false;
 		sc->graphics = *(int *)data == WSDISPLAYIO_MODE_DUMBFB;
+		if (!sc->graphics && !sc->stopped)
+			hq4fb_vc3(sc, HQ4_VC3_CURSOR, 1);
 		if (!sc->graphics && sc->gamma_set && !sc->stopped) {
 			for (int i = 0; i < 256; i++)
 				hq4fb_gamma(sc, i, i, i, i);
@@ -1021,6 +1139,26 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		mutex_exit(&sc->lock);
 		hq4fb_free_images(old);
 	}
+	if (cmd == WSDISPLAYIO_GCURMAX) {
+		struct wsdisplay_curpos *p = data;
+		p->x = p->y = HQ4_CURSOR_SIZE;
+		return 0;
+	}
+	if (cmd == WSDISPLAYIO_GCURPOS) {
+		mutex_enter(&sc->lock);
+		*(struct wsdisplay_curpos *)data = sc->cursor_pos;
+		mutex_exit(&sc->lock);
+		return 0;
+	}
+	if (cmd == WSDISPLAYIO_SCURPOS) {
+		struct wsdisplay_cursor c = {
+			.which = WSDISPLAY_CURSOR_DOPOS,
+			.pos = *(struct wsdisplay_curpos *)data,
+		};
+		return hq4fb_cursor(sc, &c, flag, l);
+	}
+	if (cmd == WSDISPLAYIO_SCURSOR)
+		return hq4fb_cursor(sc, data, flag, l);
 	if (cmd == HQ4IO_PRESENT)
 		return hq4fb_draw(sc, data, HQ4_FRAME_VERSION, 0, NULL, NULL,
 		    flag, l);

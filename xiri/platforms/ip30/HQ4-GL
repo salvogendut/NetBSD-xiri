@@ -109,6 +109,24 @@ downloads counts completed device reads on both paths. GE faults counts
 bands resolved by d_mmap, including mapping validation. These are driver
 events. Use IRIS mgras stats to count host GPU synchronization.
 
+VC3 pointer
+-----------
+
+The VC3 composites the pointer independently of both colour pages.
+Use the standard wsdisplay cursor ioctls with a 32 by 32 image and
+mask. Xorg pads smaller monochrome shapes. A set mask bit selects
+the background or foreground colour according to the image bit.
+The driver copies the data before taking the board lock, converts
+the two bitmaps into two MSB-first planes at SRAM word 0x7f80,
+and programs entries 1 and 2 at the current XMAP cursor base in
+both colour maps. Position updates include the hotspot and the
+31-pixel VC3 origin offset. Restoring the raster state after a GE
+draw leaves the pointer in place. Console handoff hides it.
+
+The public counters include hq4fb0 VC3 moves. A software cursor
+can require a new mapping on every swap while dragging. The VC3
+path avoids that read while keeping the pointer visible.
+
 Verification
 ------------
 
