@@ -4,6 +4,9 @@
 
 #include "hq4io.h"
 
+/* Maximum command burst following an empty FIFO check. */
+#define HQ4_GE_FIFO_WORDS	64
+
 #define HQ4_GE_TOKEN(t, n)	(((t) << 8) | (4 * (n)))
 #define HQ4_GE_VERTEX		HQ4_GE_TOKEN(0x00, 3)
 #define HQ4_GE_VERTEX4		HQ4_GE_TOKEN(0x00, 4)

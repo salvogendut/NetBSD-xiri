@@ -77,7 +77,7 @@ hq4_ge_emit(bus_space_tag_t st, bus_space_handle_t h, const uint32_t *words,
 	if (n & 1)
 		return false;
 	while (n) {
-		const unsigned burst = MIN(n, 64);
+		const unsigned burst = MIN(n, HQ4_GE_FIFO_WORDS);
 		const uint32_t *end = words + burst;
 		if (!hq4_fifo_empty(st, h))
 			return false;
