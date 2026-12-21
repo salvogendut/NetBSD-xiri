@@ -33,6 +33,7 @@
 #include <sys/mutex.h>
 #include <sys/systm.h>
 #include <uvm/uvm_extern.h>
+#include <uvm/uvm_page.h>
 #include <dev/wsfb/genfbvar.h>
 
 #include "hq4_pio.h"
@@ -82,10 +83,14 @@ struct hq4fb_softc {
 #ifdef IP30_HQ4_RENDER
 	struct evcnt frames, triangles, blended, textured;
 	struct evcnt lit, retained, loads, reused;
+	struct evcnt deferred, superseded, downloads, faults;
 	bool tram;
 	struct hq4_tram *resident;
 	uint64_t generation;
 	uint64_t changed;
+	/* Absolute screen bands where the displayed window is newer than
+	 * both CPU copies. A pending band has no user PTEs. */
+	uint64_t pending;
 	unsigned last_x, last_y, last_w, last_h;
 	struct hq4_extent occupied[2][HQ4_HEIGHT / BAND];
 	bool known[2];
@@ -268,11 +273,13 @@ hq4fb_upload(struct hq4fb_softc *sc, unsigned x, unsigned y, unsigned w,
 #endif
 
 #ifdef IP30_HQ4_RENDER
+static bool hq4fb_resolve(struct hq4fb_softc *, uint64_t);
+
 /*
  * Keep the two 24-bit surfaces coherent outside the active 3D window.
  * A regular wsdisplay upload only touches the displayed page. Before
  * rendering into the other page, copy the changed bands from previous,
- * the actual front snapshot, never from a concurrently changing mapping.
+ * resolving any outstanding reads before changing the window bounds.
  */
 static bool
 hq4fb_restore(struct hq4fb_softc *sc, const struct hq4_frame *f, uint32_t page)
@@ -283,8 +290,12 @@ hq4fb_restore(struct hq4fb_softc *sc, const struct hq4_frame *f, uint32_t page)
 	uint64_t dirty = sc->changed;
 
 	if (sc->last_x != f->x || sc->last_y != f->y ||
-	    sc->last_w != f->width || sc->last_h != f->height)
+	    sc->last_w != f->width || sc->last_h != f->height) {
+		if (!hq4fb_resolve(sc, UINT64_MAX))
+			return false;
 		dirty = UINT64_MAX;
+	}
+	KASSERT((dirty & sc->pending) == 0);
 	/* A 2D upload or a new window invalidates both page histories. */
 	if (dirty)
 		sc->known[0] = sc->known[1] = false;
@@ -442,51 +453,138 @@ hq4fb_background(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	}
 }
 
-/* Submit the next read before processing the previous one. There is
- * only one outstanding transfer. The two bands never share a cache line.
- */
+/* Start the next read before converting the last one. Only one transfer
+ * can be outstanding. The two staging areas never share a cache line. */
+static bool
+hq4fb_download(struct hq4fb_softc *sc, struct hq4_transfer *last,
+    unsigned x, unsigned y, unsigned width, unsigned height)
+{
+	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
+	struct hq4_transfer r = {
+		.x = x, .y = y, .width = width, .height = height,
+		.stride = width * sizeof(uint32_t),
+		.start = last->height ? last->start ^ BAND_BYTES : 0,
+	};
+	const unsigned size = r.height * r.stride;
+
+	KASSERT(size <= BAND_BYTES);
+	if (!hq4fb_ready(sc))
+		return false;
+	bus_dmamap_sync(tag, sc->map, HQ4_PAGE + r.start, size,
+	    BUS_DMASYNC_PREREAD);
+	hq4_dma_download(sc->st, sc->h, &r);
+	if (last->height)
+		hq4fb_pixels(sc, last);
+	if (!hq4_dma_finish(sc->st, sc->h, &sc->dma_stalls.ev_count))
+		return false;
+	bus_dmamap_sync(tag, sc->map, HQ4_PAGE + r.start, size,
+	    BUS_DMASYNC_POSTREAD);
+	*last = r;
+	sc->downloads.ev_count++;
+	return true;
+}
+
 static bool
 hq4fb_readback(struct hq4fb_softc *sc, const struct hq4_frame *f,
     const struct hq4_extent *bands)
 {
-	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
 	struct hq4_transfer last = { 0 };
-	struct hq4_transfer r = { 0 };
 
 	for (unsigned row = 0; row < f->height; row += BAND) {
 		struct hq4_extent b = bands[row / BAND];
-		r.y = f->y + row;
-		r.height = MIN(BAND, f->height - row);
-		if (b.left >= b.right)
-			continue;
-		r.x = f->x + b.left;
-		r.width = b.right - b.left;
-		r.stride = r.width * 4;
-		const unsigned size = r.height * r.stride;
-		if (!hq4fb_ready(sc))
+		if (b.left < b.right && !hq4fb_download(sc, &last,
+		    f->x + b.left, f->y + row, b.right - b.left,
+		    MIN(BAND, f->height - row)))
 			return false;
-		bus_dmamap_sync(tag, sc->map, HQ4_PAGE + r.start, size,
-		    BUS_DMASYNC_PREREAD);
-		hq4_dma_download(sc->st, sc->h, &r);
-		if (last.height)
-			hq4fb_pixels(sc, &last);
-		if (!hq4_dma_finish(sc->st, sc->h, &sc->dma_stalls.ev_count))
-			return false;
-		bus_dmamap_sync(tag, sc->map, HQ4_PAGE + r.start, size,
-		    BUS_DMASYNC_POSTREAD);
-		last = r;
-		r.start ^= BAND_BYTES;
 	}
 	if (last.height)
 		hq4fb_pixels(sc, &last);
 	return true;
 }
 
+/*
+ * The board is left in top-down 2D mode pointing at the front page.
+ * Band boundaries are page aligned, window boundaries need not be.
+ * Never touch the CPU's neighbouring pixels, even on a write fault.
+ */
+static bool
+hq4fb_resolve(struct hq4fb_softc *sc, uint64_t mask)
+{
+	struct hq4_transfer last = { 0 };
+	uint64_t todo = sc->pending & mask;
+
+	KASSERT(mutex_owned(&sc->lock));
+	if (!todo)
+		return true;
+	if (sc->stopped)
+		return false;
+	while (todo) {
+		const unsigned y = (ffs64(todo) - 1) * BAND;
+		const unsigned top = MAX(y, sc->last_y);
+		const unsigned end = MIN(y + BAND, sc->last_y + sc->last_h);
+		KASSERT(top < end);
+		if (!hq4fb_download(sc, &last, sc->last_x, top,
+		    sc->last_w, end - top))
+			goto timeout;
+		todo &= todo - 1;
+	}
+	hq4fb_pixels(sc, &last);
+	if (!hq4_ge_idle(sc->st, sc->h))
+		goto timeout;
+	sc->pending &= ~mask;
+	return true;
+
+timeout:
+	sc->stopped = true;
+	aprint_error_dev(sc->gen.sc_dev, "HQ4 readback timeout\n");
+	return false;
+}
+
+/*
+ * The wired genfb allocation uses pmap_kenter_pa. Removing managed
+ * user mappings leaves that kernel mapping in place. The next access
+ * goes through udv_fault and hq4fb_mmap before a PTE can be installed.
+ * Restrict this to the non-preemptible uniprocessor IP30 kernel, where
+ * another draw cannot intervene between d_mmap and pmap_enter.
+ */
+static bool
+hq4fb_defer(struct hq4fb_softc *sc, const struct hq4_frame *f)
+{
+#if defined(MULTIPROCESSOR) || defined(__HAVE_PREEMPTION)
+	return false;
+#else
+	const uint64_t mask = __BITS((f->y + f->height - 1) / BAND, f->y / BAND);
+	uint64_t todo = mask & ~sc->pending;
+
+	KASSERT(mutex_owned(&sc->lock));
+	if (BAND_BYTES % PAGE_SIZE)
+		return false;
+	while (todo) {
+		const unsigned off = (ffs64(todo) - 1) * BAND_BYTES;
+		for (unsigned i = 0; i < BAND_BYTES; i += PAGE_SIZE) {
+			paddr_t pa;
+			if (!pmap_extract(pmap_kernel(),
+			    (vaddr_t)sc->pixels + off + i, &pa))
+				return false;
+			struct vm_page *pg = PHYS_TO_VM_PAGE(pa);
+			if (!pg)
+				return false;
+			pmap_page_protect(pg, VM_PROT_NONE);
+		}
+		todo &= todo - 1;
+	}
+	sc->superseded.ev_count += popcount64(sc->pending);
+	sc->pending = mask;
+	sc->deferred.ev_count++;
+	return true;
+#endif
+}
+
 static int
 hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
     const struct hq4_vertex *v, const struct hq4_material *m,
     const struct hq4_image *images, unsigned count,
-    const struct hq4_lighting *lights)
+    const struct hq4_lighting *lights, bool defer)
 {
 	const uint32_t page = sc->front_b ? HQ4_GE_FRONT : HQ4_GE_BACK;
 	bus_space_tag_t st = sc->st;
@@ -534,7 +632,7 @@ hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	    partial ? last : NULL))
 		goto timeout;
 
-	if (black)
+	if (black && !defer)
 		hq4fb_background(sc, f, bands);
 	if (!hq4_ge_idle(st, h))
 		goto timeout;
@@ -542,7 +640,14 @@ hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	/* Re-establish the desktop's top-down pixel and register state. */
 	hq4_setup(st, h);
 	hq4_cmd(st, h, IMPACTSR_CMD_DRBPOINTERS, page, false);
-	if (!hq4fb_readback(sc, f, bands) || !hq4_ge_idle(st, h))
+	if (!defer || !hq4fb_defer(sc, f)) {
+		if (black && defer)
+			hq4fb_background(sc, f, bands);
+		if (!hq4fb_readback(sc, f, bands))
+			goto timeout;
+		sc->pending = 0;
+	}
+	if (!hq4_ge_idle(st, h))
 		goto timeout;
 	/* Switch the display pointer only after the last DMA has finished. */
 	bus_space_write_1(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_INDEX, 0);
@@ -558,8 +663,10 @@ hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
 
 timeout:
 	/* A timed-out DMA may still own the bounce buffer. */
-	sc->stopped = true;
-	aprint_error_dev(sc->gen.sc_dev, "HQ4 presentation timeout\n");
+	if (!sc->stopped) {
+		sc->stopped = true;
+		aprint_error_dev(sc->gen.sc_dev, "HQ4 presentation timeout\n");
+	}
 	return EIO;
 }
 
@@ -603,6 +710,8 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
     unsigned abi, uint64_t materials, const struct hq4_texture *textures,
     struct hq4_lit_scene *extra, int flags, struct lwp *l)
 {
+	struct hq4_frame frame = *f;
+	const bool defer = (frame.version & HQ4_FRAME_DEFER) != 0;
 	struct hq4_vertex *v;
 	struct hq4_material *m = NULL;
 	struct hq4_tram *next = NULL;
@@ -631,6 +740,8 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	if (extra && (!nlights || nlights > HQ4_MAX_LIGHTING ||
 	    extra->reserved))
 		return EINVAL;
+	frame.version &= ~HQ4_FRAME_DEFER;
+	f = &frame;
 	if (!hq4_frame_valid(f, abi))
 		return EINVAL;
 	for (unsigned i = 0; i < count; i++) {
@@ -700,7 +811,7 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 			error = E2BIG;
 		else
 			error = hq4fb_present(sc, f, v, m, images,
-			    images ? count : 0, lights);
+			    images ? count : 0, lights, defer);
 		if (!error) {
 			if (retained) {
 				sc->retained.ev_count++;
@@ -759,6 +870,10 @@ hq4fb_band(struct hq4fb_softc *sc, unsigned y)
 		return true;
 	sc->spans.ev_count += count;
 #ifdef IP30_HQ4_RENDER
+	/* A wide upload may bridge clean columns inside a GE window.
+	 * Merge any board-owned pixels before taking the upload snapshot. */
+	if (!hq4fb_resolve(sc, __BIT(y / BAND)))
+		return false;
 	sc->changed |= __BIT(y / BAND);
 #endif
 #ifdef IMPACT_DMA
@@ -816,6 +931,10 @@ hq4fb_update(void *arg)
 	COUNT(retained, "GE retained");
 	COUNT(loads, "GE loads");
 	COUNT(reused, "GE reused");
+	COUNT(deferred, "GE deferred");
+	COUNT(superseded, "GE superseded");
+	COUNT(downloads, "GE downloads");
+	COUNT(faults, "GE faults");
 #endif
 #undef COUNT
 #ifdef IMPACT_DMA
@@ -888,6 +1007,8 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		struct hq4_tram *old;
 
 		mutex_enter(&sc->lock);
+		/* Hand a coherent mapping back to genfb before console I/O. */
+		(void)hq4fb_resolve(sc, UINT64_MAX);
 		old = sc->resident;
 		sc->resident = NULL;
 		sc->known[0] = sc->known[1] = false;
@@ -937,6 +1058,18 @@ hq4fb_mmap(void *v, void *vs, off_t off, int prot)
 		return -1;
 	if (!pmap_extract(pmap_kernel(), (vaddr_t)sc->pixels + off, &pa))
 		return -1;
+#ifdef IP30_HQ4_RENDER
+	const uint64_t band = __BIT(off / BAND_BYTES);
+	mutex_enter(&sc->lock);
+	if (sc->pending & band) {
+		if (!hq4fb_resolve(sc, band)) {
+			mutex_exit(&sc->lock);
+			return -1;
+		}
+		sc->faults.ev_count++;
+	}
+	mutex_exit(&sc->lock);
+#endif
 	return mips_btop(pa);
 }
 

@@ -5,6 +5,10 @@
 #include <sys/ioccom.h>
 
 #define HQ4_FRAME_VERSION	1
+/* Optional bit in frame.version for all four submission formats. The
+ * driver may retain colour on the board until a CPU mapping needs it.
+ * The display server can retry without this bit on older kernels. */
+#define HQ4_FRAME_DEFER		0x80000000U
 #define HQ4_MAX_TRIANGLES	8192
 #define HQ4_DEPTH_LESS		1
 #define HQ4_DEPTH_LEQUAL	3

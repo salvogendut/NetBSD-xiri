@@ -69,12 +69,45 @@ when a window crosses a strip boundary.
 Before drawing, restore the hidden surface from the last displayed 2D
 snapshot. Restore just the changed bands if the window did not move or
 resize. Only a complete replacement may reuse that window's contents.
-After drawing, restore the desktop raster state. Alternate two 80 KiB
-DMA bands with at most one download outstanding. While the device fills
-one band the CPU converts the previous ABGR words to XRGB and updates
-both the genfb mapping and its comparison image. Wait for the last
-transfer before changing the XMAP display base. A timeout stops the
-worker and retains the private DMA allocation. Recover via serial.
+After drawing, restore the desktop raster state. By default the driver
+alternates two 80 KiB DMA bands with at most one download outstanding.
+While the device fills one band the CPU converts the previous ABGR words
+to XRGB and updates both the genfb mapping and its comparison image.
+Wait for the last transfer before changing the XMAP display base. A
+timeout stops the worker and retains the private DMA allocation. Recover
+via serial.
+
+On-demand framebuffer reads
+---------------------------
+
+The display server may OR HQ4_FRAME_DEFER into frame.version on any of
+the four requests. The payload sizes and pixel contract stay the same.
+An older kernel rejects the bit with EINVAL before drawing. Retry once
+with the original version. Applications still see ordinary XRGB pixels.
+
+On the non-preemptible uniprocessor IP30 kernel the driver can leave the
+latest complete window on the displayed surface. A 64-bit mask records
+which 16-row screen bands contain newer pixels. Each band covers whole
+VM pages. Before the flip, pmap_page_protect drops user translations of
+newly pending bands. The wired kernel mapping remains in place. The
+next device fault calls hq4fb_mmap, which downloads only the intersection
+of that band and the window before mapping the page. A write fault also
+needs the existing pixels for partial writes. The board lock covers this
+download and the update of both XRGB copies.
+
+Another full draw at the same bounds replaces the unread bands. Change
+the bounds or switch display mode and the driver first downloads the
+remaining bands. The 2D worker also resolves a pending band before any
+upload spanning it. Multiprocessor, preemptible or incompatible page
+layouts keep the synchronous path. Extending this to other kernels
+requires serialization across the return from d_mmap and the device
+pager's installation of the translation.
+
+In vmstat -ev, GE deferred counts accepted on-demand frames and GE
+superseded counts pending bands replaced without a download. GE
+downloads counts completed device reads on both paths. GE faults counts
+bands resolved by d_mmap, including mapping validation. These are driver
+events. Use IRIS mgras stats to count host GPU synchronization.
 
 Verification
 ------------
@@ -88,9 +121,13 @@ xdm boot as well. A single-user test cannot detect incorrect privilege
 checks at securelevel 1. Check vmstat -ev for hq4fb0 GE frames and GE
 triangles before and after the application. GE blended and GE textured
 count the two subsets independently. The indirect materials check on
-High IMPACT adds four blended and six textured triangles. On Solid
+High IMPACT adds six blended and eighteen textured triangles. On Solid
 IMPACT it adds two blended and zero textured triangles. The stock
 renderer and both boards must give identical GL colour and Z readback.
+The native test also checks two writable aliases, a single-pixel first
+write, moving an unread window and a final unread swap at console return.
+Thirty replacements of an unread 896 by 696 window at y=0 must supersede
+at least 1320 bands.
 
 The native fp-delay.c check covers the R10000 floating-point path
 exercised by the original Inventor Maze. A subnormal multiply in a
