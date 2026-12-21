@@ -68,10 +68,17 @@ hq4_rectangle(bus_space_tag_t st, bus_space_handle_t h, unsigned x, unsigned y,
 void
 hq4_setup(bus_space_tag_t st, bus_space_handle_t h)
 {
-	bus_space_write_4(st, h, IMPACTSR_CFIFO_HW, 0x47);
-	bus_space_write_4(st, h, IMPACTSR_CFIFO_LW, 0x14);
 	bus_space_write_4(st, h, IMPACTSR_VC3_BASE + IMPACTSR_VC3_INDEXDATA,
 	    0x1d000100);	/* disable the hardware cursor */
+	hq4_raster_setup(st, h);
+}
+
+/* Restoring 2D state after a GE draw must leave the VC3 sprite alone. */
+void
+hq4_raster_setup(bus_space_tag_t st, bus_space_handle_t h)
+{
+	bus_space_write_4(st, h, IMPACTSR_CFIFO_HW, 0x47);
+	bus_space_write_4(st, h, IMPACTSR_CFIFO_LW, 0x14);
 	bus_space_write_1(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_PP1SELECT, 1);
 	bus_space_write_1(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_INDEX, 0);
 	bus_space_write_4(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_MAIN_MODE,

@@ -15,6 +15,7 @@ bool hq4_wait(bus_space_tag_t, bus_space_handle_t, bus_size_t, uint32_t,
     uint64_t *);
 void hq4_cmd(bus_space_tag_t, bus_space_handle_t, unsigned, uint32_t, bool);
 void hq4_setup(bus_space_tag_t, bus_space_handle_t);
+void hq4_raster_setup(bus_space_tag_t, bus_space_handle_t);
 void hq4_rectangle(bus_space_tag_t, bus_space_handle_t, unsigned, unsigned,
     unsigned, unsigned, uint32_t);
 
