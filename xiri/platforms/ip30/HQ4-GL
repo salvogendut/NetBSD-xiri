@@ -54,6 +54,15 @@ triangles with identical state in their original order, then turn off
 texture and blend and restore depth writes. Count successful submissions
 only. A triangle crossing a strip boundary counts once.
 
+HQ4IO_LIT (version 4) lets a material select a validated lighting
+record. The kernel writes the normal and position commands for these
+triangles directly to the FIFO. Each command is four words including
+its token. An empty FIFO check permits a burst of 64 words. Reserve
+enough space for all three normals and positions before starting a
+triangle, and charge only the words sent. A repeated normal can be
+omitted within a group. Start a new budget after every state change.
+The buffered path still handles projected vertices and texture strips.
+
 Presentation
 ------------
 

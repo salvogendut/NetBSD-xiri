@@ -2,6 +2,7 @@
 #include <sys/param.h>
 #include <sys/bus.h>
 #include <sys/systm.h>
+#include <sgimips/gio/impactreg.h>
 #include "hq4_pio.h"
 #include "hq4_gl.h"
 
@@ -425,6 +426,19 @@ hq4_ge_end(bus_space_tag_t st, bus_space_handle_t h,
 	return hq4_ge_emit(st, h, end, __arraycount(end));
 }
 
+/*
+ * The lit path only needs a normal and a position, each exactly two
+ * pairs. Send them straight from the checked records. The remaining
+ * FIFO budget belongs to this material group alone.
+ */
+static inline void
+hq4_vec3(bus_space_tag_t st, bus_space_handle_t h, uint32_t token,
+    const uint32_t *v)
+{
+	bus_space_write_8(st, h, IMPACTSR_CFIFO, (uint64_t)token << 32 | v[0]);
+	bus_space_write_8(st, h, IMPACTSR_CFIFO, (uint64_t)v[1] << 32 | v[2]);
+}
+
 /* Each vertex occupies whole FIFO pairs. The GE defaults the fourth
  * component to one, so an opaque untextured vertex needs just RGB and
  * XYZ. Keep RGBA + XYZW(1) for other untextured vertices, and RGBA +
@@ -436,8 +450,8 @@ hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
     const struct hq4_lighting *lights, int32_t min, int32_t max)
 {
 	const uint32_t reset[] = { HQ4_GE_BLEND, 0, HQ4_GE_ZWRITE, 1 };
-	uint32_t batch[64] __aligned(8);
-	unsigned used = 0;
+	uint32_t batch[HQ4_GE_FIFO_WORDS] __aligned(8);
+	unsigned used = 0, remaining = 0;
 	const struct hq4_material *last = NULL;
 	const struct hq4_vertex *prev = NULL;
 	bool odd = true;
@@ -459,6 +473,7 @@ hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
 				return false;
 			used = 0;
 			if (m->flags == HQ4_LIT) {
+				remaining = 0;
 				if (!hq4_light_begin(st, h, lights + m->texture - 1))
 					return false;
 			} else {
@@ -492,26 +507,23 @@ hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
 			 * Use the last triangle actually sent in this strip. */
 			const uint32_t *norm = last && last->flags == HQ4_LIT &&
 			    last->texture == m->texture ? last->stq[2] : NULL;
-			if (used + 3 * 8 > __arraycount(batch)) {
-				if (!hq4_ge_emit(st, h, batch, used))
+			/* Reserve the worst case before the first write. */
+			if (remaining < 3 * 8) {
+				if (!hq4_fifo_empty(st, h))
 					return false;
-				used = 0;
+				remaining = HQ4_GE_FIFO_WORDS;
 			}
 			for (unsigned j = 0; j < 3; j++) {
 				const uint32_t *n = m->stq[j];
 				if (!norm || norm[0] != n[0] ||
 				    norm[1] != n[1] || norm[2] != n[2]) {
-					batch[used++] = GE_NORMAL;
-					batch[used++] = n[0];
-					batch[used++] = n[1];
-					batch[used++] = n[2];
+					hq4_vec3(st, h, GE_NORMAL, n);
 					norm = n;
+					remaining -= 4;
 				}
-				batch[used++] = HQ4_GE_VERTEX;
-				batch[used++] = v[j].rgb[0];
-				batch[used++] = v[j].rgb[1];
-				batch[used++] = v[j].rgb[2];
+				hq4_vec3(st, h, HQ4_GE_VERTEX, v[j].rgb);
 			}
+			remaining -= 3 * 4;
 			last = m;
 			prev = v;
 			continue;
@@ -622,7 +634,7 @@ hq4_ge_strip(bus_space_tag_t st, bus_space_handle_t h, uint32_t page,
 		HQ4_GE_ONE, HQ4_GE_CLEAR, HQ4_GE_CLEAR_Z,
 	};
 	const uint32_t end[] = { HQ4_GE_END, HQ4_GE_IDENTITY };
-	uint32_t batch[64] __aligned(8);
+	uint32_t batch[HQ4_GE_FIFO_WORDS] __aligned(8);
 	uint32_t last[3] = { UINT32_MAX, 0, 0 };
 	unsigned used = 0;
 
