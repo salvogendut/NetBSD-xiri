@@ -72,12 +72,17 @@ struct hq4_image {
 
 struct hq4_lists {
 	const struct hq4_list_run *runs;
+	const uint32_t *alpha; /* v6 strips only */
 	unsigned nruns;
 	unsigned offset;	/* byte offset in the device list pool */
 };
 
+struct hq4_run_stats {
+	unsigned triangles, textured, blended, images;
+};
+
 bool hq4_runs_valid(const struct hq4_list_scene *, const struct hq4_list_run *,
-    unsigned *, unsigned *, unsigned *);
+    const uint32_t *, struct hq4_run_stats *);
 bool hq4_objects_valid(const struct hq4_object_vertex *, unsigned,
     const struct hq4_mapped_vertex *, unsigned);
 void hq4_compile(uint32_t *, const struct hq4_object_vertex *, unsigned,
