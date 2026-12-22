@@ -18,7 +18,7 @@ hq4_host(bus_space_tag_t st, bus_space_handle_t h, unsigned cmd, uint32_t v)
 /* Only the CPU writes this mapping port. The table must stay wired. */
 bool
 hq4_dma_pool(bus_space_tag_t st, bus_addr_t base, bus_addr_t table,
-    unsigned pages)
+    unsigned pages, unsigned list_pages)
 {
 	bus_space_handle_t h;
 
@@ -30,6 +30,15 @@ hq4_dma_pool(bus_space_tag_t st, bus_addr_t base, bus_addr_t table,
 	bus_space_write_8(st, h, 0,
 	    0x0048300400000000ULL | pages);
 	bus_space_write_8(st, h, 0, 0x00484b0400080000ULL);
+
+	/* The display-list port has its own table base and limit.
+	 * Map the same wired pages but allow only this port to reach
+	 * the compiled commands that follow the two image buffers. */
+	if (list_pages) {
+		bus_space_write_4(st, h, 0, 0x00482808);
+		bus_space_write_8(st, h, 0, table);
+		bus_space_write_8(st, h, 0, 0x0048340400000000ULL | list_pages);
+	}
 	bus_space_barrier(st, h, 0, 8, BUS_SPACE_BARRIER_WRITE);
 	bus_space_unmap(st, h, 8);
 	return true;

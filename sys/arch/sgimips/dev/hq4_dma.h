@@ -10,7 +10,7 @@ struct hq4_transfer {
 	unsigned stride, start;		/* bytes in the pool */
 };
 
-bool hq4_dma_pool(bus_space_tag_t, bus_addr_t, bus_addr_t, unsigned);
+bool hq4_dma_pool(bus_space_tag_t, bus_addr_t, bus_addr_t, unsigned, unsigned);
 bool hq4_dma_upload(bus_space_tag_t, bus_space_handle_t,
     const struct hq4_transfer *, uint64_t *);
 
