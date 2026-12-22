@@ -88,7 +88,7 @@ ip30gfx_dma(bus_space_tag_t st, bus_addr_t base)
 	if (!hq4_fifo_empty(st, h))
 		goto unload;
 	bus_dmamap_sync(tag, map, 0, sizeof(upload), BUS_DMASYNC_PREWRITE);
-	if (hq4_dma_pool(st, base, addr, PROBE_PAGECOUNT)) {
+	if (hq4_dma_pool(st, base, addr, PROBE_PAGECOUNT, 0)) {
 		ok = hq4_dma_upload(st, h, &rect, NULL) && hq4_fifo_empty(st, h);
 		if (!ok) {
 			/* Retain the single buffer if DMA may be pending. */

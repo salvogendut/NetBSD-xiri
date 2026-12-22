@@ -22,6 +22,7 @@
 #include <sys/param.h>
 #include <sys/bitops.h>
 #include <sys/bus.h>
+#include <sys/condvar.h>
 #include <sys/device.h>
 #include <sys/evcnt.h>
 #include <sys/kernel.h>
@@ -82,6 +83,13 @@ struct hq4fb_softc {
 	struct evcnt spans, fills, pio, dma, bytes, fifo_stalls, dma_stalls;
 #ifdef IP30_HQ4_RENDER
 	struct evcnt frames, triangles, blended, textured;
+	struct evcnt builds, plays, listed, waits;
+	kcondvar_t flip;
+	unsigned submitted;
+	bool inflight;
+	uint32_t *commands;
+	uint64_t compiled;
+	unsigned ncompiled, nmapped;
 	struct evcnt lit, retained, loads, reused;
 	struct evcnt deferred, superseded, downloads, faults;
 	struct wsdisplay_curpos cursor_pos, cursor_hot;
@@ -165,7 +173,6 @@ hq4fb_span(struct hq4fb_softc *sc, unsigned x, unsigned y, const uint32_t *p)
 #else
 #define POOL_BYTES BAND_BYTES
 #endif
-#define UPLOAD_SIZE (HQ4_PAGE + POOL_BYTES)
 CTASSERT(BAND_BYTES % HQ4_PAGE == 0);
 CTASSERT(POOL_BYTES / HQ4_PAGE * sizeof(uint32_t) <= HQ4_PAGE);
 
@@ -175,8 +182,9 @@ CTASSERT(POOL_BYTES / HQ4_PAGE * sizeof(uint32_t) <= HQ4_PAGE);
  * expose the pool and its page table through the wsdisplay mapping.
  */
 static bool
-hq4fb_dma_init(struct hq4fb_softc *sc)
+hq4fb_pool(struct hq4fb_softc *sc, size_t capacity)
 {
+	const size_t bytes = HQ4_PAGE + capacity;
 	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
 	bus_dma_segment_t seg;
 	bus_dmamap_t map;
@@ -185,32 +193,37 @@ hq4fb_dma_init(struct hq4fb_softc *sc)
 	uint32_t *table;
 	int n;
 
-	if (bus_dmamem_alloc(tag, UPLOAD_SIZE, MAX(PAGE_SIZE, HQ4_PAGE), 0,
+	if (bus_dmamem_alloc(tag, bytes, MAX(PAGE_SIZE, HQ4_PAGE), 0,
 	    &seg, 1, &n, BUS_DMA_NOWAIT))
 		return false;
-	if (bus_dmamem_map(tag, &seg, n, UPLOAD_SIZE, &va, BUS_DMA_NOWAIT))
+	if (bus_dmamem_map(tag, &seg, n, bytes, &va, BUS_DMA_NOWAIT))
 		goto free;
-	if (bus_dmamap_create(tag, UPLOAD_SIZE, 1, UPLOAD_SIZE, 0,
+	if (bus_dmamap_create(tag, bytes, 1, bytes, 0,
 	    BUS_DMA_NOWAIT, &map))
 		goto unmap;
-	if (bus_dmamap_load(tag, map, va, UPLOAD_SIZE, NULL,
+	if (bus_dmamap_load(tag, map, va, bytes, NULL,
 	    BUS_DMA_NOWAIT))
 		goto destroy;
 	addr = map->dm_segs[0].ds_addr;
 	if (map->dm_nsegs != 1 || (addr & (HQ4_PAGE - 1)) ||
-	    addr > UINT32_MAX - UPLOAD_SIZE)
+	    addr > UINT32_MAX - bytes)
 		goto unload;
 
 	table = va;
-	for (unsigned i = 0; i < POOL_BYTES / HQ4_PAGE; i++)
+	for (unsigned i = 0; i < capacity / HQ4_PAGE; i++)
 		table[i] = addr / HQ4_PAGE + 1 + i;
 	bus_dmamap_sync(tag, map, 0, HQ4_PAGE, BUS_DMASYNC_PREWRITE);
-	if (!hq4_dma_pool(sc->st, sc->base, addr, POOL_BYTES / HQ4_PAGE)) {
+	const unsigned pages = capacity > POOL_BYTES ? capacity / HQ4_PAGE : 0;
+	if (!hq4_dma_pool(sc->st, sc->base, addr, POOL_BYTES / HQ4_PAGE, pages)) {
 		bus_dmamap_sync(tag, map, 0, HQ4_PAGE, BUS_DMASYNC_POSTWRITE);
 		goto unload;
 	}
 	sc->map = map;
 	sc->upload = (uint32_t *)((uint8_t *)va + HQ4_PAGE);
+#ifdef IP30_HQ4_RENDER
+	if (pages)
+		sc->commands = sc->upload + POOL_BYTES / 4;
+#endif
 	return true;
 
 unload:
@@ -218,10 +231,23 @@ unload:
 destroy:
 	bus_dmamap_destroy(tag, map);
 unmap:
-	bus_dmamem_unmap(tag, va, UPLOAD_SIZE);
+	bus_dmamem_unmap(tag, va, bytes);
 free:
 	bus_dmamem_free(tag, &seg, n);
 	return false;
+}
+
+static bool
+hq4fb_dma_init(struct hq4fb_softc *sc)
+{
+#ifdef IP30_HQ4_RENDER
+	/* A short supply of contiguous memory should only disable lists. */
+	CTASSERT(HQ4_LIST_BYTES % HQ4_PAGE == 0);
+	CTASSERT((POOL_BYTES + HQ4_LIST_BYTES) / HQ4_PAGE * 4 <= HQ4_PAGE);
+	if (hq4fb_pool(sc, POOL_BYTES + HQ4_LIST_BYTES))
+		return true;
+#endif
+	return hq4fb_pool(sc, POOL_BYTES);
 }
 
 static bool
@@ -504,6 +530,66 @@ hq4fb_readback(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	return true;
 }
 
+/* Return the board to the desktop's top-down pixel and register state. */
+static bool
+hq4fb_end_draw(struct hq4fb_softc *sc, uint32_t page)
+{
+	if (!hq4_ge_idle(sc->st, sc->h))
+		return false;
+	hq4_raster_setup(sc->st, sc->h);
+	hq4_cmd(sc->st, sc->h, IMPACTSR_CMD_DRBPOINTERS, page, false);
+	return true;
+}
+
+/* Switch the display pointer only after the last DMA has finished. */
+static bool
+hq4fb_flip(struct hq4fb_softc *sc, uint32_t page)
+{
+	bus_space_tag_t st = sc->st;
+	bus_space_handle_t h = sc->h;
+
+	if (!hq4_ge_idle(st, h))
+		return false;
+	bus_space_write_1(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_INDEX, 0);
+	bus_space_write_4(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_DIB,
+	    0x1c0c8000 | page);
+	sc->front_b = !sc->front_b;
+	sc->frames.ev_count++;
+	return true;
+}
+
+/* One asynchronous draw can be outstanding, on the back page.
+ * Before reusing a list or reading the display, complete the page flip
+ * under the same lock as submission. The console worker can let the
+ * X server keep running while the engines are still busy. */
+static bool
+hq4fb_finish(struct hq4fb_softc *sc, bool wait)
+{
+	bus_space_tag_t st = sc->st;
+	bus_space_handle_t h = sc->h;
+	const uint32_t page = sc->front_b ? HQ4_GE_FRONT : HQ4_GE_BACK;
+
+	KASSERT(mutex_owned(&sc->lock));
+	if (!sc->inflight)
+		return true;
+	if (sc->stopped)
+		return false;
+	if (!wait && (unsigned)(getticks() - sc->submitted) < hz &&
+	    (bus_space_read_4(st, h, IMPACTSR_DMABUSY) & IMPACT_HQ_BUSY_UPLOAD))
+		return true;
+	if (!hq4fb_end_draw(sc, page) || !hq4fb_flip(sc, page))
+		goto fail;
+	sc->inflight = false;
+	sc->deferred.ev_count++;
+	if (wait)
+		sc->waits.ev_count++;
+	return true;
+fail:
+	sc->stopped = true;
+	aprint_error_dev(sc->gen.sc_dev, "HQ4 page flip timeout\n");
+	return false;
+}
+
 /*
  * The board is left in top-down 2D mode pointing at the front page.
  * Band boundaries are page aligned, window boundaries need not be.
@@ -516,6 +602,8 @@ hq4fb_resolve(struct hq4fb_softc *sc, uint64_t mask)
 	uint64_t todo = sc->pending & mask;
 
 	KASSERT(mutex_owned(&sc->lock));
+	if (!hq4fb_finish(sc, true))
+		return false;
 	if (!todo)
 		return true;
 	if (sc->stopped)
@@ -577,7 +665,6 @@ hq4fb_defer(struct hq4fb_softc *sc, const struct hq4_frame *f)
 	}
 	sc->superseded.ev_count += popcount64(sc->pending);
 	sc->pending = mask;
-	sc->deferred.ev_count++;
 	return true;
 #endif
 }
@@ -586,7 +673,8 @@ static int
 hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
     const struct hq4_vertex *v, const struct hq4_material *m,
     const struct hq4_image *images, unsigned count,
-    const struct hq4_lighting *lights, bool defer)
+    const struct hq4_lighting *lights, bool defer,
+    const struct hq4_lists *lists)
 {
 	const uint32_t page = sc->front_b ? HQ4_GE_FRONT : HQ4_GE_BACK;
 	bus_space_tag_t st = sc->st;
@@ -631,35 +719,39 @@ hq4fb_present(struct hq4fb_softc *sc, const struct hq4_frame *f,
 		}
 	}
 	if (!hq4_ge_draw(st, h, page, f, v, m, images, count, lights,
-	    partial ? last : NULL))
+	    partial ? last : NULL, lists))
 		goto timeout;
 
+	/* Only lists can reuse commands in the DMA pool. Revoke CPU
+	 * access before handing this page to the worker. Other ABIs
+	 * keep their existing synchronous presentation behaviour. */
+	if (defer && lists && hq4fb_defer(sc, f)) {
+		bus_space_barrier(st, h, IMPACTSR_CFIFO, 8, BUS_SPACE_BARRIER_WRITE);
+		sc->known[target] = false;
+		sc->triangles.ev_count += f->triangles;
+		sc->inflight = true;
+		sc->submitted = getticks();
+		cv_signal(&sc->flip);
+		return 0;
+	}
 	if (black && !defer)
 		hq4fb_background(sc, f, bands);
-	if (!hq4_ge_idle(st, h))
+	if (!hq4fb_end_draw(sc, page))
 		goto timeout;
-
-	/* Re-establish the desktop's top-down pixel and register state. */
-	hq4_raster_setup(st, h);
-	hq4_cmd(st, h, IMPACTSR_CMD_DRBPOINTERS, page, false);
-	if (!defer || !hq4fb_defer(sc, f)) {
+	if (defer && !lists && hq4fb_defer(sc, f)) {
+		sc->deferred.ev_count++;
+	} else {
 		if (black && defer)
 			hq4fb_background(sc, f, bands);
 		if (!hq4fb_readback(sc, f, bands))
 			goto timeout;
 		sc->pending = 0;
 	}
-	if (!hq4_ge_idle(st, h))
+	if (!hq4fb_flip(sc, page))
 		goto timeout;
-	/* Switch the display pointer only after the last DMA has finished. */
-	bus_space_write_1(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_INDEX, 0);
-	bus_space_write_4(st, h, IMPACTSR_XMAP_BASE + IMPACTSR_XMAP_DIB,
-	    0x1c0c8000 | page);
 	sc->known[target] = black;
 	if (black)
 		memcpy(last, bands, n * sizeof(*bands));
-	sc->front_b = !sc->front_b;
-	sc->frames.ev_count++;
 	sc->triangles.ev_count += f->triangles;
 	return 0;
 
@@ -707,6 +799,46 @@ hq4fb_retained(struct hq4fb_softc *sc, const struct hq4_lit_scene *p)
 	return true;
 }
 
+static void
+hq4fb_sync_lists(struct hq4fb_softc *sc, int operations)
+{
+	bus_dma_tag_t tag = &sgimips_default_bus_dma_tag;
+	const size_t offset = HQ4_PAGE + POOL_BYTES;
+
+	if (sc->ncompiled)
+		bus_dmamap_sync(tag, sc->map, offset,
+		    sc->ncompiled * HQ4_LIST_WORDS * 4, operations);
+	if (sc->nmapped)
+		bus_dmamap_sync(tag, sc->map, offset + HQ4_MAPPED_BASE * 4,
+		    sc->nmapped * HQ4_MAPPED_WORDS * 4, operations);
+}
+
+/* Upload and display lists occupy separate DMA ranges. Drain the previous
+ * frame before writes. Do not reuse storage after a board timeout. */
+static int
+hq4fb_lists(struct hq4fb_softc *sc, const struct hq4_list_scene *p,
+    const struct hq4_object_vertex *objects, const struct hq4_mapped_vertex *t)
+{
+	KASSERT(mutex_owned(&sc->lock));
+	if (!sc->graphics)
+		return EBUSY;
+	if (!sc->render || sc->stopped || !sc->commands)
+		return ENODEV;
+	if (p->compiled)
+		return p->compiled == sc->compiled && p->triangles == sc->ncompiled &&
+		    p->textured == sc->nmapped ? 0 : ESTALE;
+	hq4fb_sync_lists(sc, BUS_DMASYNC_POSTWRITE);
+	hq4_compile(sc->commands, objects, 3 * p->triangles, t, 3 * p->textured);
+	sc->ncompiled = p->triangles;
+	sc->nmapped = p->textured;
+	/* Zero requests compilation. The provider reserves UINT64_MAX
+	 * for a kernel without display-list support. */
+	if (++sc->compiled == UINT64_MAX)
+		sc->compiled = 1;
+	hq4fb_sync_lists(sc, BUS_DMASYNC_PREWRITE);
+	return 0;
+}
+
 static int
 hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
     unsigned abi, uint64_t materials, const struct hq4_texture *textures,
@@ -714,7 +846,15 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 {
 	struct hq4_frame frame = *f;
 	const bool defer = (frame.version & HQ4_FRAME_DEFER) != 0;
-	struct hq4_vertex *v;
+	struct hq4_vertex *v = NULL;
+	struct hq4_list_scene *program = abi == HQ4_LIST_VERSION ?
+	    (struct hq4_list_scene *)extra : NULL;
+	struct hq4_list_run *runs = NULL;
+	struct hq4_object_vertex *objects = NULL;
+	struct hq4_mapped_vertex *mapped = NULL;
+	struct hq4_lists lists;
+	size_t rsize = 0, osize = 0, tsize = 0;
+	unsigned listed = 0, used = 0;
 	struct hq4_material *m = NULL;
 	struct hq4_tram *next = NULL;
 	struct hq4_image *images = NULL;
@@ -757,18 +897,53 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 			return E2BIG;
 	}
 	size = 3 * f->triangles * sizeof(*v);
-	v = kmem_alloc(size, KM_SLEEP);
-	error = copyin((const void *)(uintptr_t)f->vertices, v, size);
+	if (program) {
+		if (!program->nruns || program->nruns > HQ4_LIST_RUNS ||
+		    program->triangles > HQ4_LIST_TRIANGLES ||
+		    program->textured > HQ4_LIST_TEXTRIANGLES)
+			return EINVAL;
+		rsize = program->nruns * sizeof(*runs);
+		runs = kmem_alloc(rsize, KM_SLEEP);
+		error = copyin((const void *)(uintptr_t)program->runs, runs, rsize);
+		if (!error && !hq4_runs_valid(program, runs, &listed, &textured, &used))
+			error = EINVAL;
+		lists.runs = runs;
+		lists.nruns = program->nruns;
+		lists.offset = POOL_BYTES;
+		if (!error && !program->compiled) {
+			osize = 3 * program->triangles * sizeof(*objects);
+			tsize = 3 * program->textured * sizeof(*mapped);
+			if (osize) {
+				objects = kmem_alloc(osize, KM_SLEEP);
+				error = copyin((const void *)(uintptr_t)program->objects,
+				    objects, osize);
+			}
+			if (!error && tsize) {
+				mapped = kmem_alloc(tsize, KM_SLEEP);
+				error = copyin((const void *)(uintptr_t)program->mapped,
+				    mapped, tsize);
+			}
+			if (!error && !hq4_objects_valid(objects, 3 * program->triangles,
+			    mapped, 3 * program->textured))
+				error = EINVAL;
+		}
+	}
+	if (!error && size) {
+		v = kmem_alloc(size, KM_SLEEP);
+		error = copyin((const void *)(uintptr_t)f->vertices, v, size);
+	}
 	if (error == 0 && !extra && !hq4_vertices_valid(v, 3 * f->triangles))
 		error = EINVAL;
 	if (error == 0 && textures) {
 		msize = f->triangles * sizeof(*m);
-		m = kmem_alloc(msize, KM_SLEEP);
-		error = copyin((const void *)(uintptr_t)materials, m, msize);
+		if (msize) {
+			m = kmem_alloc(msize, KM_SLEEP);
+			error = copyin((const void *)(uintptr_t)materials, m, msize);
+		}
 		if (!error && !hq4_materials_valid(f, m, textures, count,
-		    &blended, &textured, v, nlights, &lit))
+		    &blended, &textured, v, nlights, &lit, used))
 			error = EINVAL;
-		if (!error && extra && !lit)
+		if (!error && extra && !lit && !listed)
 			error = EINVAL;
 		if (!error && extra) {
 			lsize = nlights * sizeof(*lights);
@@ -808,12 +983,16 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	if (error == 0) {
 		if (!retained)
 			mutex_enter(&sc->lock);
-		if (next && !hq4_ge_layout(images, count,
+		if (!hq4fb_finish(sc, true))
+			error = EIO;
+		if (!error && next && !hq4_ge_layout(images, count,
 		    sc->resident ? sc->resident->images : NULL))
 			error = E2BIG;
-		else
+		if (!error && program)
+			error = hq4fb_lists(sc, program, objects, mapped);
+		if (!error)
 			error = hq4fb_present(sc, f, v, m, images,
-			    images ? count : 0, lights, defer);
+			    images ? count : 0, lights, defer, program ? &lists : NULL);
 		if (!error) {
 			if (retained) {
 				sc->retained.ev_count++;
@@ -828,7 +1007,16 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 				extra->generation = images ? sc->generation : 0;
 			sc->blended.ev_count += blended;
 			sc->textured.ev_count += textured;
-			sc->lit.ev_count += lit;
+			sc->lit.ev_count += lit + listed;
+			if (program) {
+				if (program->compiled)
+					sc->plays.ev_count++;
+				else
+					sc->builds.ev_count++;
+				sc->listed.ev_count += listed;
+				sc->triangles.ev_count += listed;
+				program->compiled = sc->compiled;
+			}
 			for (unsigned i = 0; images && i < count; i++) {
 				if (images[i].resident)
 					sc->reused.ev_count++;
@@ -845,7 +1033,14 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 		kmem_free(lights, lsize);
 	if (m)
 		kmem_free(m, msize);
-	kmem_free(v, size);
+	if (v)
+		kmem_free(v, size);
+	if (objects)
+		kmem_free(objects, osize);
+	if (mapped)
+		kmem_free(mapped, tsize);
+	if (runs)
+		kmem_free(runs, rsize);
 	return error;
 }
 #endif
@@ -930,6 +1125,10 @@ hq4fb_update(void *arg)
 	COUNT(blended, "GE blended");
 	COUNT(textured, "GE textured");
 	COUNT(lit, "GE lit");
+	COUNT(builds, "GE builds");
+	COUNT(waits, "GE waits");
+	COUNT(plays, "GE plays");
+	COUNT(listed, "GE listed");
 	COUNT(retained, "GE retained");
 	COUNT(loads, "GE loads");
 	COUNT(reused, "GE reused");
@@ -950,9 +1149,24 @@ hq4fb_update(void *arg)
 	mutex_enter(&sc->lock);
 	sc->render = sc->upload != NULL;
 	mutex_exit(&sc->lock);
+	const unsigned interval = MAX(1, hz / 10);
+	unsigned last = getticks() - interval;
 #endif
 	for (;;) {
 		mutex_enter(&sc->lock);
+#ifdef IP30_HQ4_RENDER
+		/* Poll for a newly submitted flip once per tick. The more
+		 * expensive console scan retains its own 10 Hz cadence. */
+		if (sc->inflight)
+			(void)hq4fb_finish(sc, false);
+		unsigned elapsed = getticks() - last;
+		if (!sc->stopped && (sc->inflight || elapsed < interval)) {
+			cv_timedwait(&sc->flip, &sc->lock,
+			    sc->inflight ? 1 : interval - elapsed);
+			mutex_exit(&sc->lock);
+			continue;
+		}
+#endif
 		for (unsigned y = 0; !sc->stopped && y < HQ4_HEIGHT; y += BAND) {
 			if (!hq4fb_band(sc, y)) {
 				/* Never reuse a possibly active DMA buffer. */
@@ -962,10 +1176,17 @@ hq4fb_update(void *arg)
 			}
 		}
 		bool stopped = sc->stopped;
+#ifdef IP30_HQ4_RENDER
+		last = getticks();
+		if (!stopped)
+			cv_timedwait(&sc->flip, &sc->lock, interval);
+#endif
 		mutex_exit(&sc->lock);
 		if (stopped)
 			kthread_exit(ETIMEDOUT);
+#ifndef IP30_HQ4_RENDER
 		kpause("hq4fb", false, MAX(1, hz / 10), NULL);
+#endif
 	}
 }
 
@@ -1125,6 +1346,10 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		mutex_enter(&sc->lock);
 		/* Hand a coherent mapping back to genfb before console I/O. */
 		(void)hq4fb_resolve(sc, UINT64_MAX);
+		if (!sc->stopped) {
+			hq4fb_sync_lists(sc, BUS_DMASYNC_POSTWRITE);
+			sc->ncompiled = sc->nmapped = 0;
+		}
 		old = sc->resident;
 		sc->resident = NULL;
 		sc->known[0] = sc->known[1] = false;
@@ -1159,6 +1384,13 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 	}
 	if (cmd == WSDISPLAYIO_SCURSOR)
 		return hq4fb_cursor(sc, data, flag, l);
+	if (cmd == HQ4IO_CAPS) {
+		mutex_enter(&sc->lock);
+		*(uint32_t *)data = sc->commands && sc->render && !sc->stopped ?
+		    HQ4_CAP_LISTS : 0;
+		mutex_exit(&sc->lock);
+		return 0;
+	}
 	if (cmd == HQ4IO_PRESENT)
 		return hq4fb_draw(sc, data, HQ4_FRAME_VERSION, 0, NULL, NULL,
 		    flag, l);
@@ -1166,6 +1398,11 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		const struct hq4_material_frame *p = data;
 		return hq4fb_draw(sc, &p->frame, HQ4_MATERIAL_VERSION,
 		    p->materials, p->textures, NULL, flag, l);
+	}
+	if (cmd == HQ4IO_LISTS) {
+		struct hq4_list_scene *p = data;
+		return hq4fb_draw(sc, &p->lit.scene.frame, HQ4_LIST_VERSION,
+		    p->lit.scene.materials, p->lit.scene.textures, &p->lit, flag, l);
 	}
 	if (cmd == HQ4IO_LIT) {
 		struct hq4_lit_scene *p = data;
@@ -1330,6 +1567,9 @@ hq4fb_finalize(device_t self)
 	prop_dictionary_set_bool(props, "is_console", device_unit(self) == 0);
 	mutex_init(&sc->lock, MUTEX_DEFAULT, IPL_NONE);
 #ifdef IP30_HQ4_RENDER
+	cv_init(&sc->flip, "hq4flip");
+#endif
+#ifdef IP30_HQ4_RENDER
 	sc->cmap.gcc_cookie = sc;
 	sc->cmap.gcc_set_mapreg = hq4fb_setcolor;
 	prop_dictionary_set_uint64(props, "cmap_callback", (uintptr_t)&sc->cmap);
@@ -1337,6 +1577,9 @@ hq4fb_finalize(device_t self)
 	genfb_init(&sc->gen);
 	if (sc->gen.sc_private == NULL || genfb_attach(&sc->gen, &ops) != 0) {
 		aprint_error_dev(self, "cannot initialize genfb\n");
+#ifdef IP30_HQ4_RENDER
+		cv_destroy(&sc->flip);
+#endif
 		mutex_destroy(&sc->lock);
 	kmem_free(sc->previous, FB_BYTES);
 		uvm_km_free(kernel_map, (vaddr_t)sc->pixels, FB_BYTES, UVM_KMF_WIRED);

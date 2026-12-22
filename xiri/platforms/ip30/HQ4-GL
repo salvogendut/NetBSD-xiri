@@ -25,7 +25,7 @@ chooses DMA addresses. No securelevel change is needed.
 
 sys/arch/sgimips/dev/hq4io.h defines the private wire layout. A frame
 replaces a complete opaque rectangle, positioned from screen top left.
-Each of up to 8192 triangles has three vertices with normalized device
+Each of up to 8192 ordinary triangles has three vertices with normalized device
 positions and RGB values. The kernel checks the header, copies the
 bounded vertex array once and checks binary32 bit patterns without
 using the FPU. HQ4IO_PRESENT (version 1) accepts LESS or LEQUAL with
@@ -63,6 +63,60 @@ triangle, and charge only the words sent. A repeated normal can be
 omitted within a group. Start a new budget after every state change.
 The buffered path still handles projected vertices and texture strips.
 
+Compiled geometry
+-----------------
+
+HQ4IO_CAPS reports HQ4_CAP_LISTS if the driver can accept HQ4IO_LISTS
+(version 5). Probe before using the extension. A failed query or a
+clear bit selects the existing scene path. The smaller DMA pool stays
+usable for image transfers if the larger allocation fails.
+
+A list scene extends the lit scene with two object-space arrays and
+an ordered sequence of runs. A run selects a range of triangles, the
+light record, face convention and optional texture. It specifies the
+number of ordinary triangles that precede it. Multiple runs at the same
+insertion point execute in order. A list-only scene may have zero
+ordinary triangles. Check all of the following before submission.
+
+* Limit stored geometry to 34,816 plain and 4,096 textured triangles.
+  Each vertex has XYZ and a normal. Textured vertices add STQ. Check
+  every component on upload. Supply both arrays on a cache miss.
+* Accept up to 2,048 runs. Limit total replay to 38,912 triangles,
+  including at most 4,096 textured ones. Check the first triangle and
+  count against the selected array before computing a DMA offset.
+* Supply normalized Y bounds for every run. Use [-1, 1] if unsure.
+  These hints only determine which depth strips receive the run. The
+  driver sets the window masks and controls the memory layout.
+
+With compiled set to zero the kernel emits the vertex commands into
+private memory after the two upload bands. A plain triangle uses 24
+words and a textured one uses 42. The full allocation has a 4 KiB
+table and 1,024 mapped 4 KiB pages. The image port sees only the bands.
+No caller-supplied command words enter the FIFO. During replay the
+driver sets transforms, lighting, textures, face culling and two-sided
+lighting at draw time and uses HQ4 display-list jumps for the vertices.
+
+Save the returned compiled generation while both arrays remain unchanged.
+A hit checks the generation and array counts and ignores the two vertex
+pointers. The kernel still copies and checks the runs and current state.
+If another drawable replaces this single cache, retry ESTALE with zero
+and complete arrays. The texture generation is independent.
+
+A deferred list submission may leave one draw on the back page. The
+worker wakes to retire the draw and flip to that page after the GE
+drains. The next submission, CPU resolution or mode switch can force
+completion under the board lock. A timeout stops display updates without
+releasing the active DMA memory. The regular console scan remains at
+10 Hz.
+
+Use vmstat -ev to check GE builds and GE plays. They count successful
+list scenes with a new upload and with a generation hit respectively.
+GE listed counts their triangles before culling and strip expansion.
+GE waits counts synchronous retirements of outstanding list frames.
+All three triangle counters (GE triangles, GE lit and GE textured)
+include the applicable list geometry.
+
+
 Presentation
 ------------
 
@@ -90,7 +144,7 @@ On-demand framebuffer reads
 ---------------------------
 
 The display server may OR HQ4_FRAME_DEFER into frame.version on any of
-the four requests. The payload sizes and pixel contract stay the same.
+the five requests. The payload sizes and pixel contract stay the same.
 An older kernel rejects the bit with EINVAL before drawing. Retry once
 with the original version. Applications still see ordinary XRGB pixels.
 
@@ -155,6 +209,12 @@ The native test also checks two writable aliases, a single-pixel first
 write, moving an unread window and a final unread swap at console return.
 Thirty replacements of an unread 896 by 696 window at y=0 must supersede
 at least 1320 bands.
+
+The lists mode of present.c also checks malformed requests, a stale
+generation, mixed draw order, changing matrices and face state, the
+first mapping access after a deferred swap and textured lists on High
+IMPACT. The GLX test deletes and redefines a list using the same name
+and compares late CPU readback against stock Mesa.
 
 The native fp-delay.c check covers the R10000 floating-point path
 exercised by the original Inventor Maze. A subnormal multiply in a

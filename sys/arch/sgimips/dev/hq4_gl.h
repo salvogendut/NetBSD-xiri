@@ -62,17 +62,39 @@ struct hq4_image {
 	unsigned page;
 	bool compact, resident;
 };
+
+/* Normal and XYZ, or STPQ, normal and XYZW. Each DMA range is aligned. */
+#define HQ4_LIST_WORDS		24
+#define HQ4_MAPPED_WORDS	42
+#define HQ4_MAPPED_BASE		(HQ4_LIST_TRIANGLES * HQ4_LIST_WORDS)
+#define HQ4_LIST_BYTES		((HQ4_MAPPED_BASE + \
+				    HQ4_LIST_TEXTRIANGLES * HQ4_MAPPED_WORDS) * 4)
+
+struct hq4_lists {
+	const struct hq4_list_run *runs;
+	unsigned nruns;
+	unsigned offset;	/* byte offset in the device list pool */
+};
+
+bool hq4_runs_valid(const struct hq4_list_scene *, const struct hq4_list_run *,
+    unsigned *, unsigned *, unsigned *);
+bool hq4_objects_valid(const struct hq4_object_vertex *, unsigned,
+    const struct hq4_mapped_vertex *, unsigned);
+void hq4_compile(uint32_t *, const struct hq4_object_vertex *, unsigned,
+    const struct hq4_mapped_vertex *, unsigned);
+
 bool hq4_frame_valid(const struct hq4_frame *, unsigned);
 bool hq4_texture_valid(const struct hq4_texture *, unsigned);
 bool hq4_lighting_valid(const struct hq4_lighting *, unsigned);
 bool hq4_materials_valid(const struct hq4_frame *, const struct hq4_material *,
     const struct hq4_texture *, unsigned, unsigned *, unsigned *,
-    const struct hq4_vertex *, unsigned, unsigned *);
+    const struct hq4_vertex *, unsigned, unsigned *, unsigned);
 bool hq4_vertices_valid(const struct hq4_vertex *, unsigned);
 bool hq4_ge_layout(struct hq4_image *, unsigned, const struct hq4_image *);
 bool hq4_ge_draw(bus_space_tag_t, bus_space_handle_t, uint32_t,
     const struct hq4_frame *, const struct hq4_vertex *,
     const struct hq4_material *, const struct hq4_image *, unsigned,
-    const struct hq4_lighting *, const struct hq4_extent *);
+    const struct hq4_lighting *, const struct hq4_extent *,
+    const struct hq4_lists *);
 
 #endif

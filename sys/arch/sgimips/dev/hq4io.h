@@ -5,7 +5,7 @@
 #include <sys/ioccom.h>
 
 #define HQ4_FRAME_VERSION	1
-/* Optional bit in frame.version for all four submission formats. The
+/* Optional bit in frame.version for all submission formats. The
  * driver may retain colour on the board until a CPU mapping needs it.
  * The display server can retry without this bit on older kernels. */
 #define HQ4_FRAME_DEFER		0x80000000U
@@ -123,6 +123,65 @@ struct hq4_lit_scene {
 	uint32_t count, reserved;
 };
 
+/*
+ * Version 5 interleaves immutable, lit triangle lists with the regular
+ * version 4 triangles. The lists only supply data. All opcodes, DMA
+ * addresses and transfer lengths are generated inside the driver.
+ *
+ * The triangle counts in frame and in this extension are independent.
+ * A list-only scene may have no ordinary triangles. A run appears before
+ * the ordinary triangle at "before" (frame.triangles means at the end).
+ * Runs with the same insertion point execute in array order. Projected Y
+ * hints in [-1,1] select depth strips, never the clear or a memory address.
+ */
+#define HQ4_LIST_VERSION	5
+#define HQ4_LIST_RUNS		2048
+#define HQ4_LIST_TRIANGLES	34816
+#define HQ4_LIST_TEXTRIANGLES	4096
+/* Replays may use the same object storage more than once. Cap mapped
+ * triangles independently to bound the number of DMA words per pass. */
+#define HQ4_LIST_REPLAY		(HQ4_LIST_TRIANGLES + HQ4_LIST_TEXTRIANGLES)
+#define HQ4_LIST_CCW		1	/* front in bottom-up GL coordinates */
+#define HQ4_LIST_TWO_SIDE	2	/* light both faces */
+#define HQ4_LIST_OPEN		4	/* keep both, light front only */
+
+struct hq4_object_vertex {
+	uint32_t xyz[3], normal[3];
+};
+
+struct hq4_mapped_vertex {
+	struct hq4_object_vertex v;
+	uint32_t stq[3];		/* before perspective division */
+};
+
+struct hq4_list_run {
+	uint32_t before;
+	uint32_t first, count;	/* offset and length in object triangles */
+	uint32_t light;		/* one-based version 4 lighting index */
+	uint32_t texture;	/* zero or one-based image for mapped data */
+	uint32_t flags;
+	uint32_t low, high;	/* conservative projected Y bounds */
+};
+
+struct hq4_list_scene {
+	struct hq4_lit_scene lit;
+	uint64_t objects;	/* 3 * triangles object-space vertices */
+	uint64_t mapped;	/* 3 * textured hq4_mapped_vertex records */
+	uint64_t runs;		/* nruns hq4_list_run records */
+	/*
+	 * Submit zero for new geometry. Success returns a nonzero
+	 * generation covering both arrays. On a hit the driver ignores
+	 * their addresses. After eviction retry with zero on ESTALE.
+	 * The transform, lighting, images and runs may change on a hit.
+	 */
+	uint64_t compiled;
+	uint32_t triangles, textured, nruns, reserved;
+};
+
+/* Read-only. Older drivers return ENOTTY. */
+#define HQ4_CAP_LISTS		0x00000001
+#define HQ4IO_CAPS		_IOR('W', 245, uint32_t)
+#define HQ4IO_LISTS		_IOWR('W', 244, struct hq4_list_scene)
 #define HQ4IO_LIT		_IOWR('W', 243, struct hq4_lit_scene)
 #define HQ4IO_SCENE		_IOW('W', 242, struct hq4_scene)
 #define HQ4IO_MATERIALS	_IOW('W', 241, struct hq4_material_frame)
