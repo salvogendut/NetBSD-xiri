@@ -847,8 +847,10 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 	struct hq4_frame frame = *f;
 	const bool defer = (frame.version & HQ4_FRAME_DEFER) != 0;
 	struct hq4_vertex *v = NULL;
-	struct hq4_list_scene *program = abi == HQ4_LIST_VERSION ?
-	    (struct hq4_list_scene *)extra : NULL;
+	struct hq4_strip_scene *strips = abi == HQ4_STRIP_VERSION ?
+	    (struct hq4_strip_scene *)extra : NULL;
+	struct hq4_list_scene *program = strips ? &strips->lists :
+	    abi == HQ4_LIST_VERSION ? (struct hq4_list_scene *)extra : NULL;
 	struct hq4_list_run *runs = NULL;
 	struct hq4_object_vertex *objects = NULL;
 	struct hq4_mapped_vertex *mapped = NULL;
@@ -905,8 +907,18 @@ hq4fb_draw(struct hq4fb_softc *sc, const struct hq4_frame *f,
 		rsize = program->nruns * sizeof(*runs);
 		runs = kmem_alloc(rsize, KM_SLEEP);
 		error = copyin((const void *)(uintptr_t)program->runs, runs, rsize);
-		if (!error && !hq4_runs_valid(program, runs, &listed, &textured, &used))
-			error = EINVAL;
+		lists.alpha = strips ? strips->alpha : NULL;
+		if (!error) {
+			struct hq4_run_stats stats;
+			if (!hq4_runs_valid(program, runs, lists.alpha, &stats))
+				error = EINVAL;
+			else {
+				listed = stats.triangles;
+				textured = stats.textured;
+				blended = stats.blended;
+				used = stats.images;
+			}
+		}
 		lists.runs = runs;
 		lists.nruns = program->nruns;
 		lists.offset = POOL_BYTES;
@@ -1386,8 +1398,13 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		return hq4fb_cursor(sc, data, flag, l);
 	if (cmd == HQ4IO_CAPS) {
 		mutex_enter(&sc->lock);
-		*(uint32_t *)data = sc->commands && sc->render && !sc->stopped ?
-		    HQ4_CAP_LISTS : 0;
+		uint32_t caps = 0;
+		if (sc->commands && sc->render && !sc->stopped) {
+			caps = HQ4_CAP_LISTS;
+			if (sc->tram)
+				caps |= HQ4_CAP_STRIPS;
+		}
+		*(uint32_t *)data = caps;
 		mutex_exit(&sc->lock);
 		return 0;
 	}
@@ -1398,6 +1415,12 @@ hq4fb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag, struct lwp *l)
 		const struct hq4_material_frame *p = data;
 		return hq4fb_draw(sc, &p->frame, HQ4_MATERIAL_VERSION,
 		    p->materials, p->textures, NULL, flag, l);
+	}
+	if (cmd == HQ4IO_STRIPS) {
+		struct hq4_strip_scene *scene = data;
+		struct hq4_lit_scene *p = &scene->lists.lit;
+		return hq4fb_draw(sc, &p->scene.frame, HQ4_STRIP_VERSION,
+		    p->scene.materials, p->scene.textures, p, flag, l);
 	}
 	if (cmd == HQ4IO_LISTS) {
 		struct hq4_list_scene *p = data;

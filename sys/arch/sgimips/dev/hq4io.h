@@ -178,8 +178,28 @@ struct hq4_list_scene {
 	uint32_t triangles, textured, nruns, reserved;
 };
 
+/*
+ * Version 6 uses the same validated vertex bank as version 5. All runs
+ * are textured triangle strips lit by two directional lights. The
+ * storage size is still a count of triples. A run starts at vertex
+ * "first" and emits count triangles from count + 2 consecutive vertices.
+ * Use no untextured list storage or two-sided lighting. Ordinary triangles
+ * may still be inserted before, between and after strips as in v5.
+ */
+#define HQ4_STRIP_VERSION	6
+#define HQ4_STRIP_BLEND		8	/* source alpha over destination */
+#define HQ4_STRIP_KEEP_Z	16	/* test, but do not write depth */
+#define HQ4_STRIP_VERTICES	(3 * HQ4_LIST_TEXTRIANGLES)
+
+struct hq4_strip_scene {
+	struct hq4_list_scene lists;
+	uint32_t alpha[HQ4_MAX_LIGHTING];	/* binary32 diffuse alpha */
+};
+
 /* Read-only. Older drivers return ENOTTY. */
 #define HQ4_CAP_LISTS		0x00000001
+#define HQ4_CAP_STRIPS		0x00000002
+#define HQ4IO_STRIPS		_IOWR('W', 246, struct hq4_strip_scene)
 #define HQ4IO_CAPS		_IOR('W', 245, uint32_t)
 #define HQ4IO_LISTS		_IOWR('W', 244, struct hq4_list_scene)
 #define HQ4IO_LIT		_IOWR('W', 243, struct hq4_lit_scene)

@@ -16,7 +16,8 @@ hq4_frame_valid(const struct hq4_frame *f, unsigned expected)
 	    HQ4_SCENE_TRIANGLES : HQ4_MAX_TRIANGLES;
 
 	if (f->version != expected ||
-	    (!f->triangles && expected != HQ4_LIST_VERSION) ||
+	    (!f->triangles && expected != HQ4_LIST_VERSION &&
+	    expected != HQ4_STRIP_VERSION) ||
 	    f->triangles > limit ||
 	    (f->depth != HQ4_DEPTH_LESS && f->depth != HQ4_DEPTH_LEQUAL) ||
 	    f->x >= HQ4_WIDTH || f->y >= HQ4_HEIGHT ||
@@ -66,6 +67,7 @@ hq4_texture_valid(const struct hq4_texture *t, unsigned abi)
 CTASSERT(sizeof(struct hq4_lighting) == 240);
 CTASSERT(sizeof(struct hq4_lit_scene) == 592);
 CTASSERT(sizeof(struct hq4_list_scene) == 640);
+CTASSERT(sizeof(struct hq4_strip_scene) == 1152);
 CTASSERT(sizeof(struct hq4_object_vertex) == 24);
 CTASSERT(sizeof(struct hq4_mapped_vertex) == 36);
 CTASSERT(sizeof(struct hq4_list_run) == 32);
@@ -131,22 +133,24 @@ hq4_lighting_valid(const struct hq4_lighting *lights, unsigned count)
  */
 static bool
 hq4_light_begin(bus_space_tag_t st, bus_space_handle_t h,
-    const struct hq4_lighting *t)
+    const struct hq4_lighting *t, const uint32_t *alpha, unsigned flags)
 {
 	const uint32_t begin[] __aligned(8) = {
-		HQ4_GE_BLEND, 0, HQ4_GE_ZWRITE, 1,
+		HQ4_GE_BLEND, !!(flags & HQ4_STRIP_BLEND),
+		HQ4_GE_ZWRITE, !(flags & HQ4_STRIP_KEEP_Z),
 		HQ4_GE_MATRIX, 0x1700, HQ4_GE_IDENTITY,
 		GE_MODEL_AMBIENT, 0, 0, 0, HQ4_GE_ONE,
 		GE_MATERIAL, 0x408, 0x1200, HQ4_GE_ONE, HQ4_GE_ONE,
 		    HQ4_GE_ONE, HQ4_GE_ONE,
 		GE_MATERIAL, 0x408, 0x1201, HQ4_GE_ONE, HQ4_GE_ONE,
-		    HQ4_GE_ONE, HQ4_GE_ONE,
+		    HQ4_GE_ONE, alpha ? *alpha : HQ4_GE_ONE,
 		GE_MATERIAL, 0x408, 0x1202, HQ4_GE_ONE, HQ4_GE_ONE,
 		    HQ4_GE_ONE, HQ4_GE_ONE,
 		GE_MATERIAL, 0x408, 0x1600, GE_RGB4(t->emission),
 		GE_SHININESS, 0x408, 0x1601, t->shininess,
 		GE_LIGHT_POSITION, 0, GE_RGB3(t->source[0].position), 0,
-		GE_LIGHT_POSITION, 1, GE_RGB4(t->source[1].position),
+		GE_LIGHT_POSITION, 1, GE_RGB3(t->source[1].position),
+		    alpha ? 0 : HQ4_GE_ONE,
 		GE_LIGHT_AMBIENT, 0, GE_RGB4(t->source[0].ambient),
 		GE_LIGHT_AMBIENT, 1, GE_RGB4(t->source[1].ambient),
 		GE_LIGHT_DIFFUSE, 0, GE_RGB4(t->source[0].diffuse),
@@ -164,16 +168,18 @@ hq4_light_begin(bus_space_tag_t st, bus_space_handle_t h,
 	words[17] = 0x1700;
 	words[18] = GE_LOAD_MATRIX;
 	memcpy(words + 19, t->view, sizeof(t->view));
-	words[35] = HQ4_GE_TRIANGLES;
+	words[35] = alpha ? HQ4_GE_TSTRIP : HQ4_GE_TRIANGLES;
 	return hq4_ge_emit(st, h, begin, __arraycount(begin)) &&
 	    hq4_ge_emit(st, h, words, __arraycount(words));
 }
 
 static bool
-hq4_light_end(bus_space_tag_t st, bus_space_handle_t h)
+hq4_light_end(bus_space_tag_t st, bus_space_handle_t h, bool strip)
 {
-	static const uint32_t end[] = {
-		HQ4_GE_END, GE_LIGHTING_OFF, GE_LIGHT_OFF, 0, GE_LIGHT_OFF, 1,
+	const uint32_t end[] = {
+		strip ? HQ4_GE_END_TSTRIP : HQ4_GE_END,
+		GE_LIGHTING_OFF, GE_LIGHT_OFF, 0, GE_LIGHT_OFF, 1,
+		HQ4_GE_BLEND, 0, HQ4_GE_ZWRITE, 1,
 		GE_NORMALIZE, 0, HQ4_GE_MATRIX, 0x1701, HQ4_GE_IDENTITY,
 		HQ4_GE_MATRIX, 0x1700, HQ4_GE_IDENTITY,
 	};
@@ -379,11 +385,53 @@ hq4_ykey(const struct hq4_vertex *v)
 	return hq4_key(v->xyz[1]);
 }
 
+/*
+ * Each strip restarts winding and consumes two additional vertices.
+ * Bound both the source range and the total work for repeated ranges,
+ * even when using a previously compiled vertex bank.
+ */
+static bool
+hq4_strips_valid(const struct hq4_list_scene *s, const struct hq4_list_run *r,
+    const uint32_t *alpha, struct hq4_run_stats *stats)
+{
+	const unsigned n = s->textured * 3;
+	const unsigned flags = HQ4_LIST_CCW | HQ4_LIST_OPEN |
+	    HQ4_STRIP_BLEND | HQ4_STRIP_KEEP_Z;
+	unsigned before = 0, submitted = 0, triangles = 0, blended = 0, used = 0;
+
+	if (s->triangles || n < 3 || s->lit.count > HQ4_MAX_LIGHTING)
+		return false;
+	for (unsigned i = 0; i < s->nruns; i++, r++) {
+		if (r->before < before || r->before > s->lit.scene.frame.triangles ||
+		    !r->count || r->count > n - 2 ||
+		    r->first > n - (r->count + 2) ||
+		    r->count + 2 > HQ4_STRIP_VERTICES - submitted ||
+		    !r->light || r->light > s->lit.count ||
+		    alpha[r->light - 1] > HQ4_GE_ONE ||
+		    !r->texture || r->texture > HQ4_SCENE_TEXTURES ||
+		    (r->flags & ~flags) ||
+		    (r->low & 0x7fffffffU) > HQ4_GE_ONE ||
+		    (r->high & 0x7fffffffU) > HQ4_GE_ONE ||
+		    hq4_key(r->low) > hq4_key(r->high))
+			return false;
+		used |= __BIT(r->texture - 1);
+		before = r->before;
+		submitted += r->count + 2;
+		triangles += r->count;
+		if (r->flags & HQ4_STRIP_BLEND)
+			blended += r->count;
+	}
+	stats->triangles = stats->textured = triangles;
+	stats->blended = blended;
+	stats->images = used;
+	return true;
+}
+
 /* A run is only a selection of complete, previously checked triangles.
  * Bound total work too, including a caller replaying the same range. */
 bool
 hq4_runs_valid(const struct hq4_list_scene *s, const struct hq4_list_run *r,
-    unsigned *total, unsigned *textured, unsigned *images)
+    const uint32_t *alpha, struct hq4_run_stats *stats)
 {
 	unsigned before = 0, plain = 0, mapped = 0, used = 0;
 
@@ -391,6 +439,8 @@ hq4_runs_valid(const struct hq4_list_scene *s, const struct hq4_list_run *r,
 	    s->triangles > HQ4_LIST_TRIANGLES ||
 	    s->textured > HQ4_LIST_TEXTRIANGLES)
 		return false;
+	if (alpha)
+		return hq4_strips_valid(s, r, alpha, stats);
 	for (unsigned i = 0; i < s->nruns; i++, r++) {
 		const unsigned n = r->texture ? s->textured : s->triangles;
 		const unsigned modes = HQ4_LIST_TWO_SIDE | HQ4_LIST_OPEN;
@@ -416,9 +466,10 @@ hq4_runs_valid(const struct hq4_list_scene *s, const struct hq4_list_run *r,
 		}
 		before = r->before;
 	}
-	*total = plain + mapped;
-	*textured = mapped;
-	*images = used;
+	stats->triangles = plain + mapped;
+	stats->textured = mapped;
+	stats->blended = 0;
+	stats->images = used;
 	return true;
 }
 
@@ -503,13 +554,16 @@ hq4_ge_faces(bus_space_tag_t st, bus_space_handle_t h, unsigned flags,
 	return hq4_ge_emit(st, h, setup, __arraycount(setup));
 }
 
-/* The board owns the list buffer until the final GE drain. A jump is
- * ordered with respect to the preceding and following FIFO commands. */
+/*
+ * The board owns each range until the final GE drain. A strip is
+ * addressed in mapped vertices, all other ranges in triangles.
+ */
 static bool
 hq4_ge_call(bus_space_tag_t st, bus_space_handle_t h, unsigned base,
-    unsigned first, unsigned count, bool mapped)
+    unsigned first, unsigned count, bool mapped, bool strip)
 {
-	const unsigned stride = mapped ? HQ4_MAPPED_WORDS : HQ4_LIST_WORDS;
+	const unsigned stride = strip ? HQ4_MAPPED_WORDS / 3 :
+	    mapped ? HQ4_MAPPED_WORDS : HQ4_LIST_WORDS;
 	const unsigned bank = mapped ? HQ4_MAPPED_BASE : 0;
 	const uint32_t offset = base + (bank + first * stride) * 4;
 
@@ -538,15 +592,35 @@ hq4_ge_lists(bus_space_tag_t st, bus_space_handle_t h,
 		if (hq4_key(r->high) < min || hq4_key(r->low) > max)
 			continue;
 		if (light != r->light || flags != r->flags || texture != r->texture) {
-			if (light && !hq4_light_end(st, h))
+			if (light && !hq4_light_end(st, h, lists->alpha != NULL))
 				return false;
 			light = r->light;
 			flags = r->flags;
 			texture = r->texture;
+			if (lists->alpha && (flags & HQ4_STRIP_BLEND)) {
+				const uint32_t blend[] = {
+					HQ4_GE_TEX_OFF, HQ4_GE_BLEND_FUNC, 0x302, 0x303
+				};
+				if (!hq4_ge_emit(st, h, blend, __arraycount(blend)))
+					return false;
+			}
 			if (!hq4_ge_faces(st, h, flags, true) ||
 			    (texture && !hq4_ge_bind(st, h, &images[texture - 1])) ||
-			    !hq4_light_begin(st, h, lights + light - 1))
+			    !hq4_light_begin(st, h, lights + light - 1,
+			        lists->alpha ? lists->alpha + light - 1 : NULL, flags))
 				return false;
+		} else if (lists->alpha) {
+			const uint32_t restart[] = {
+				HQ4_GE_END_TSTRIP, HQ4_GE_TSTRIP
+			};
+			if (!hq4_ge_emit(st, h, restart, __arraycount(restart)))
+				return false;
+		}
+		if (lists->alpha) {
+			if (!hq4_ge_call(st, h, lists->offset, r->first,
+			    r->count + 2, true, true))
+				return false;
+			continue;
 		}
 		unsigned count = r->count;
 		while (*next < lists->nruns) {
@@ -559,10 +633,11 @@ hq4_ge_lists(bus_space_tag_t st, bus_space_handle_t h,
 			(*next)++;
 			count += p->count;
 		}
-		if (!hq4_ge_call(st, h, lists->offset, r->first, count, texture != 0))
+		if (!hq4_ge_call(st, h, lists->offset, r->first, count,
+		    texture != 0, false))
 			return false;
 	}
-	return !light || (hq4_light_end(st, h) &&
+	return !light || (hq4_light_end(st, h, lists->alpha != NULL) &&
 	    hq4_ge_faces(st, h, HQ4_LIST_CCW, false));
 }
 
@@ -617,7 +692,7 @@ hq4_ge_end(bus_space_tag_t st, bus_space_handle_t h,
 		m->texture ? HQ4_GE_END_TSTRIP : HQ4_GE_END, HQ4_GE_TEX_OFF
 	};
 	if (m->flags == HQ4_LIT)
-		return hq4_light_end(st, h);
+		return hq4_light_end(st, h, false);
 	return hq4_ge_emit(st, h, end, __arraycount(end));
 }
 
@@ -682,7 +757,7 @@ hq4_ge_materials(bus_space_tag_t st, bus_space_handle_t h,
 			used = 0;
 			if (m->flags == HQ4_LIT) {
 				remaining = 0;
-				if (!hq4_light_begin(st, h, lights + m->texture - 1))
+				if (!hq4_light_begin(st, h, lights + m->texture - 1, NULL, 0))
 					return false;
 			} else {
 				if (m->texture && !hq4_ge_bind(st, h,

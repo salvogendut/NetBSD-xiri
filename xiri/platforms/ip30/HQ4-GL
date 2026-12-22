@@ -140,11 +140,44 @@ Wait for the last transfer before changing the XMAP display base. A
 timeout stops the worker and retains the private DMA allocation. Recover
 via serial.
 
+Lit textured triangle strips
+----------------------------
+
+HQ4_CAP_STRIPS reports that the list pool and texture RAM are available
+for HQ4IO_STRIPS (version 6). Use this request for a sequence of strips
+lit by two directional lights, with optional ordinary triangles between
+strips. The earlier requests and their payloads are unchanged.
+
+The scene starts with the v5 layout. Set the number of untextured
+object triples to zero. The mapped array still occupies 3 * textured
+vertices, including any padding. Supply valid vertices even for padding.
+Run first is a vertex index, count is the number of triangles. A run
+consumes count + 2 consecutive mapped vertices and starts with fresh
+strip winding. The sum of those lengths is bounded by 12,288 vertices,
+even for overlapping or replayed ranges. Each jump addresses exactly
+14 kernel-generated words per selected vertex. All runs need a valid
+texture and a lighting record. The original insertion order and Y bounds
+apply, including across depth strips.
+
+For a strip, both light positions have W = 0. The parallel alpha array
+holds binary32 diffuse alpha in [0,1] per lighting record. HQ4_LIST_CCW
+and HQ4_LIST_OPEN retain their meanings. HQ4_STRIP_BLEND selects source
+alpha and one minus source alpha. HQ4_STRIP_KEEP_Z inhibits depth writes.
+A strip cannot request two-sided lighting. End each strip before jumping
+to another range, even when both ranges are adjacent in memory. Restore
+depth writes and turn off blending on leaving the group.
+
+Use compiled = 0 whenever the geometry or texture coordinates change.
+The same mapped vertices can be reused by generation across v5 and v6
+requests with matching counts. Recheck all ranges, references, flags,
+and the submitted vertex budget before a hit. For any unsupported case,
+clients can use the older path or resolve the image in software.
+
 On-demand framebuffer reads
 ---------------------------
 
 The display server may OR HQ4_FRAME_DEFER into frame.version on any of
-the five requests. The payload sizes and pixel contract stay the same.
+the six requests. The payload sizes and pixel contract stay the same.
 An older kernel rejects the bit with EINVAL before drawing. Retry once
 with the original version. Applications still see ordinary XRGB pixels.
 
