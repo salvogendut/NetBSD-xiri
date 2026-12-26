@@ -2367,6 +2367,12 @@ irix_o32_sysmp(struct lwp *l, const void *args, register_t *rval)
 
 /* Stream TCP and pathname Unix sockets. Translate every foreign constant:
  * IRIX SOCK_STREAM is 2, native SOCK_STREAM is 1. */
+#define IRIX_SOL_SOCKET		0xffff
+#define IRIX_SO_SNDBUF		0x1001
+#define IRIX_SO_RCVBUF		0x1002
+#define IRIX_SO_ERROR		0x1007
+#define IRIX_LOCAL_SPACE	(128 * 1024)
+
 struct irix_socket_args {
 	syscallarg(int32_t) domain;
 	syscallarg(int32_t) type;
@@ -2384,15 +2390,36 @@ irix_socket(struct lwp *l, const void *args, register_t *rval)
 	if (SCARG(uap, type) != 2)
 		return SCARG(uap, type) == 1 ? ESOCKTNOSUPPORT : EPROTONOSUPPORT;
 	if (SCARG(uap, domain) == 1) {
+		const int space = IRIX_LOCAL_SPACE;
+		struct socket *so;
+		file_t *fp;
+		int error, fd;
+
 		if (SCARG(uap, protocol) != 0)
 			return EPROTONOSUPPORT;
-		SCARG(&native, domain) = AF_LOCAL;
-	} else {
-		if (SCARG(uap, protocol) != 0 && SCARG(uap, protocol) != 6)
-			return EPROTOTYPE;
-		SCARG(&native, domain) = AF_INET;
-		SCARG(&native, protocol) = IPPROTO_TCP;
+
+		/*
+		 * Both IRIX releases start local streams with 128 KiB in
+		 * each direction. Set the defaults before publishing the
+		 * descriptor. Leave the native reservation in place if a
+		 * socket or process limit prevents increasing it.
+		 */
+		error = fsocreate(AF_LOCAL, &so, SOCK_STREAM, 0, &fd, &fp,
+		    NULL);
+		if (error)
+			return error;
+		(void)so_setsockopt(l, so, SOL_SOCKET, SO_SNDBUF, &space,
+		    sizeof(space));
+		(void)so_setsockopt(l, so, SOL_SOCKET, SO_RCVBUF, &space,
+		    sizeof(space));
+		fd_affix(l->l_proc, fp, fd);
+		*rval = fd;
+		return 0;
 	}
+	if (SCARG(uap, protocol) != 0 && SCARG(uap, protocol) != 6)
+		return EPROTOTYPE;
+	SCARG(&native, domain) = AF_INET;
+	SCARG(&native, protocol) = IPPROTO_TCP;
 	SCARG(&native, type) = SOCK_STREAM;
 	return sys___socket30(l, &native, rval);
 }
@@ -2784,10 +2811,23 @@ irix_getsockopt(struct lwp *l, const void *args, register_t *rval)
 	struct sockopt opt;
 	struct socket *so;
 	int32_t length = 0, result;
-	int error, pending;
+	int error, name, value;
 
-	if (SCARG(uap, level) != 0xffff || SCARG(uap, name) != 0x1007)
+	if (SCARG(uap, level) != IRIX_SOL_SOCKET)
 		return ENOPROTOOPT;
+	switch (SCARG(uap, name)) {
+	case IRIX_SO_ERROR:
+		name = SO_ERROR;
+		break;
+	case IRIX_SO_SNDBUF:
+		name = SO_SNDBUF;
+		break;
+	case IRIX_SO_RCVBUF:
+		name = SO_RCVBUF;
+		break;
+	default:
+		return ENOPROTOOPT;
+	}
 	if (SCARG(uap, value) != 0) {
 		error = copyin(irix_pointer(SCARG(uap, len)), &length,
 		    sizeof(length));
@@ -2799,16 +2839,16 @@ irix_getsockopt(struct lwp *l, const void *args, register_t *rval)
 	error = fd_getsock(SCARG(uap, fd), &so);
 	if (error != 0)
 		return error;
-	sockopt_init(&opt, SOL_SOCKET, SO_ERROR, sizeof(pending));
+	sockopt_init(&opt, SOL_SOCKET, name, sizeof(value));
 	error = sogetopt(so, &opt);
 	if (error == 0)
-		error = sockopt_getint(&opt, &pending);
+		error = sockopt_getint(&opt, &value);
 	sockopt_destroy(&opt);
 	fd_putfile(SCARG(uap, fd));
 	*rval = 0;
 	if (error != 0 || SCARG(uap, value) == 0)
 		return error;
-	result = irix_error_number(pending);
+	result = name == SO_ERROR ? irix_error_number(value) : value;
 	length = MIN((size_t)length, sizeof(result));
 	error = copyout(&result, irix_pointer(SCARG(uap, value)), length);
 	if (error == 0)
@@ -2836,13 +2876,25 @@ irix_setsockopt(struct lwp *l, const void *args, register_t *rval)
 	if (SCARG(uap, level) == 6 && SCARG(uap, name) == 1) {
 		SCARG(&native, level) = IPPROTO_TCP;
 		SCARG(&native, name) = TCP_NODELAY;
-	} else if (SCARG(uap, level) == 0xffff && SCARG(uap, name) == 8) {
+	} else if (SCARG(uap, level) == IRIX_SOL_SOCKET) {
 		SCARG(&native, level) = SOL_SOCKET;
-		SCARG(&native, name) = SO_KEEPALIVE;
+		switch (SCARG(uap, name)) {
+		case 8:
+			SCARG(&native, name) = SO_KEEPALIVE;
+			break;
+		case IRIX_SO_SNDBUF:
+			SCARG(&native, name) = SO_SNDBUF;
+			break;
+		case IRIX_SO_RCVBUF:
+			SCARG(&native, name) = SO_RCVBUF;
+			break;
+		default:
+			return EINVAL;
+		}
 	} else {
 		return EINVAL;
 	}
-	/* Both qualified options contain one big-endian signed 32-bit int.
+	/* These options contain one big-endian signed 32-bit int.
 	 * The native routine copies it once, while holding the fd reference. */
 	SCARG(&native, s) = SCARG(uap, fd);
 	SCARG(&native, val) = irix_pointer(SCARG(uap, value));
