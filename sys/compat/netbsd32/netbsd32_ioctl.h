@@ -74,6 +74,19 @@
 /* from <sys/audioio.h> */
 #define AUDIO_WSEEK32	_IOR('A', 25, netbsd32_u_long)
 
+/*
+ * From <sys/videoio.h>.  The overlay member of the native v4l2_format
+ * union has pointers, so the union starts at byte 4 for 32-bit callers
+ * and byte 8 for 64-bit callers.  Translate single-plane capture only.
+ */
+struct netbsd32_v4l2_format {
+	uint32_t type;
+	uint8_t raw_data[200];
+};
+#define VIDIOC_G_FMT32		_IOWR('V', 4, struct netbsd32_v4l2_format)
+#define VIDIOC_S_FMT32		_IOWR('V', 5, struct netbsd32_v4l2_format)
+#define VIDIOC_TRY_FMT32	_IOWR('V', 64, struct netbsd32_v4l2_format)
+
 /* from <sys/scsiio.h> */
 struct netbsd32_scsireq {
 	netbsd32_u_long flags, timeout;
