@@ -48,9 +48,10 @@ struct irix_usync_args {
 int irix_usync_cntl(struct lwp *, const void *, register_t *);
 void irix_usync_release(struct irix_process *);
 struct irix_gate_key;
-int irix_share_usync(struct irix_process *, struct irix_gate_key *, bool, bool);
+int irix_share_usync(struct irix_process *, struct irix_gate_key *,
+    uint32_t, bool, register_t *);
 int irix_usync_group_op(struct irix_usync_state **, kmutex_t *,
-    struct irix_gate_key *, bool, bool);
+    struct irix_gate_key *, uint32_t, bool, register_t *);
 void irix_usync_free(struct irix_usync_state *);
 int irix_nsproc(struct lwp *, const void *, register_t *);
 int irix_thread_ctl(struct lwp *, uint32_t, uint32_t, uint32_t, register_t *);

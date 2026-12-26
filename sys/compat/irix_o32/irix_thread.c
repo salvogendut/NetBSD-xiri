@@ -376,10 +376,11 @@ irix_thread_ctl(struct lwp *l, uint32_t cmd, uint32_t id, uint32_t signo,
 
 #define IRIX_USYNC_INTR_BLOCK	2
 #define IRIX_USYNC_UNBLOCK	4
+#define IRIX_USYNC_GET_STATE	11
 #define IRIX_USYNC_VERSION	1002
 #define IRIX_USYNC_MAX_CREDITS	256	/* distinct preposted addresses */
 
-/* Only the prefix used by libc for these two operations. The n32 ABI
+/* Only the prefix used by libc for these operations. The n32 ABI
  * carries the address in a 64-bit field, high word first. */
 struct irix_usync_request {
 	uint32_t version, pad, addr_hi, addr_lo;
@@ -482,18 +483,45 @@ irix_usync_release(struct irix_process *ip)
 	ip->usync = NULL;
 }
 
+/* The caller holds the process or share-group lock. A state query by
+ * ustestsema() observes preposted wakes without allocating a table or
+ * consuming a wake. A grant handed directly to a waiter is already spent. */
+static struct irix_usync_credit *
+irix_usync_credit(struct irix_usync_state *s, uint32_t addr,
+    const struct irix_gate_key *object)
+{
+	if (s != NULL) {
+		for (unsigned int i = 0; i < s->ncredits; i++) {
+			struct irix_usync_credit *c = &s->credits[i];
+			if (object ? gate_key_equal(&c->object, object) :
+			    c->address == addr)
+				return c;
+		}
+	}
+	return NULL;
+}
+
+static int
+irix_usync_count(struct irix_usync_state *s, uint32_t addr,
+    const struct irix_gate_key *object, register_t *retval)
+{
+	const struct irix_usync_credit *c = irix_usync_credit(s, addr, object);
+
+	if (c != NULL && c->count > INT_MAX)
+		return EOVERFLOW;
+	*retval = c == NULL ? 0 : c->count;
+	return 0;
+}
+
 static int
 irix_usync_wait(struct irix_usync_state *s, uint32_t addr,
     const struct irix_gate_key *object, kmutex_t *lock)
 {
 	struct irix_usync_waiter waiter;
 	int error = 0;
+	struct irix_usync_credit *c = irix_usync_credit(s, addr, object);
 
-	for (unsigned int i = 0; i < s->ncredits; i++) {
-		struct irix_usync_credit *c = &s->credits[i];
-		if (object ? !gate_key_equal(&c->object, object) :
-		    c->address != addr)
-			continue;
+	if (c != NULL) {
 		if (--c->count == 0) {
 			if (object)
 				gate_key_release(&c->object);
@@ -532,11 +560,8 @@ irix_usync_wake(struct irix_usync_state *s, uint32_t addr,
 		cv_signal(&w->cv);
 		return 0;
 	}
-	for (unsigned int i = 0; i < s->ncredits; i++) {
-		credit = &s->credits[i];
-		if (object ? !gate_key_equal(&credit->object, object) :
-		    credit->address != addr)
-			continue;
+	credit = irix_usync_credit(s, addr, object);
+	if (credit != NULL) {
 		if (credit->count == UINT_MAX)
 			return EOVERFLOW;
 		credit->count++;
@@ -561,14 +586,17 @@ irix_usync_wake(struct irix_usync_state *s, uint32_t addr,
  * A waiting process keeps its group's table alive until it returns. */
 int
 irix_usync_group_op(struct irix_usync_state **table, kmutex_t *lock,
-    struct irix_gate_key *object, bool wake, bool one_waiter)
+    struct irix_gate_key *object, uint32_t op, bool one_waiter,
+    register_t *retval)
 {
 	KASSERT(mutex_owned(lock));
+	if (op == IRIX_USYNC_GET_STATE)
+		return irix_usync_count(*table, 0, object, retval);
 	if (*table == NULL) {
 		*table = kmem_zalloc(sizeof(**table), KM_SLEEP);
 		TAILQ_INIT(&(*table)->waiters);
 	}
-	if (wake)
+	if (op == IRIX_USYNC_UNBLOCK)
 		return irix_usync_wake(*table, 0, object);
 	if (one_waiter) {
 		struct irix_usync_waiter *w;
@@ -594,7 +622,8 @@ irix_usync_cntl(struct lwp *l, const void *args, register_t *retval)
 	int error;
 
 	if (p->p_md.md_abi != _MIPS_BSD_API_N32 ||
-	    (op != IRIX_USYNC_INTR_BLOCK && op != IRIX_USYNC_UNBLOCK))
+	    (op != IRIX_USYNC_INTR_BLOCK && op != IRIX_USYNC_UNBLOCK &&
+	    op != IRIX_USYNC_GET_STATE))
 		return ENOSYS;
 	if (ptr > INT32_MAX - (sizeof(req) - 1))
 		return EFAULT;
@@ -611,7 +640,7 @@ irix_usync_cntl(struct lwp *l, const void *args, register_t *retval)
 	}
 	if (p->p_vmspace->vm_refcnt != (ip->share != NULL ? 2 : 1))
 		return EOPNOTSUPP;
-	/* libpthread leaves policy uninitialized on the wake path. */
+	/* libpthread leaves policy uninitialized on wake and query. */
 	if (req.version != IRIX_USYNC_VERSION || req.flags != 0 ||
 	    (op == IRIX_USYNC_INTR_BLOCK && req.policy != 1 &&
 	    !(ip->share != NULL && req.policy == 2)))
@@ -621,13 +650,17 @@ irix_usync_cntl(struct lwp *l, const void *args, register_t *retval)
 	if ((req.addr_lo & 3) != 0)
 		return EINVAL;
 
+	*retval = 0;
 	/* Shared mappings need a backing-object key across processes. */
 	vm_map_lock_read(map);
 	if (!uvm_map_lookup_entry(map, req.addr_lo, &entry) ||
 	    UVM_ET_ISSUBMAP(entry) || !(entry->protection & VM_PROT_READ))
 		error = EFAULT;
-	else if (ip->share == NULL && entry->inheritance != MAP_INHERIT_COPY)
-		error = EOPNOTSUPP;
+	else if (ip->share == NULL && entry->inheritance != MAP_INHERIT_COPY) {
+		/* No group can have posted to this process's shared gate. */
+		vm_map_unlock_read(map);
+		return op == IRIX_USYNC_GET_STATE ? 0 : EOPNOTSUPP;
+	}
 	vm_map_unlock_read(map);
 	if (error != 0)
 		return error;
@@ -637,14 +670,17 @@ irix_usync_cntl(struct lwp *l, const void *args, register_t *retval)
 		error = gate_key_acquire(ip, req.addr_lo, &key);
 		if (error)
 			return error;
-		error = irix_share_usync(ip, &key, op == IRIX_USYNC_UNBLOCK,
-		    req.policy == 2);
+		error = irix_share_usync(ip, &key, op, req.policy == 2, retval);
 		gate_key_release(&key);
-		*retval = 0;
 		return error;
 	}
 
 	mutex_enter(p->p_lock);
+	if (op == IRIX_USYNC_GET_STATE) {
+		error = irix_usync_count(ip->usync, req.addr_lo, NULL, retval);
+		mutex_exit(p->p_lock);
+		return error;
+	}
 	if (ip->usync == NULL) {
 		mutex_exit(p->p_lock);
 		spare = kmem_zalloc(sizeof(*spare), KM_SLEEP);
@@ -662,6 +698,5 @@ irix_usync_cntl(struct lwp *l, const void *args, register_t *retval)
 	mutex_exit(p->p_lock);
 	if (spare != NULL)
 		kmem_free(spare, sizeof(*spare));
-	*retval = 0;
 	return error;
 }
