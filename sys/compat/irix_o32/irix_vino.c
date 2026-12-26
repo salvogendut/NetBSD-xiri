@@ -12,6 +12,7 @@
 
 #include <arch/sgimips/dev/vinoio.h>
 #include <compat/irix_o32/irix_vino.h>
+#include <compat/irix_o32/irix_evo.h>
 
 struct irix_vino_query {
 	uint32_t board, buffer, length;
@@ -159,6 +160,14 @@ irix_vino_ioctl(int fd, unsigned long cmd, void *arg, register_t *rval)
 
 	if ((fp = fd_getfile(fd)) == NULL)
 		return EBADF;
+	/* Both boards implement the SGI video board query, but their
+	 * response structures and all other controls differ. */
+	if (cmd == IRIX_VID_GETBOARDINFO && fp->f_type == DTYPE_VNODE &&
+	    fp->f_vnode->v_type == VCHR &&
+	    major(fp->f_vnode->v_rdev) == devsw_name2chr("evoctl", NULL, 0)) {
+		error = irix_evo_info(fp, arg, rval);
+		goto out;
+	}
 	if (fp->f_type != DTYPE_VNODE || fp->f_vnode->v_type != VCHR ||
 	    major(fp->f_vnode->v_rdev) != devsw_name2chr("vinoctl", NULL, 0))
 		goto out;

@@ -14,6 +14,9 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
+#include <sys/conf.h>
+#include <sys/poll.h>
+#include <sys/select.h>
 #include <sys/device.h>
 #include <sys/intr.h>
 #include <sys/kthread.h>
@@ -28,18 +31,22 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sgimips/dev/bridgereg.h>
 #include <sgimips/dev/heartvar.h>
 #include <sgimips/dev/evoreg.h>
+#include <sgimips/dev/evoio.h>
 
 #define EVO_WINDOW		0x01000000
 #define EVO_VECTOR		24	/* after base I/O vectors 16..23 */
 #define EVO_DIRECT		0x80000000U
-/* Both modes use UYVY, two bytes per pixel. The first is the default
- * 525-line timing used by SGI Video In. The second scales to square pixels
- * and crops the last three lines of each field. */
+/*
+ * UYVY, two bytes per pixel. SGI uses 720 for digital and analogue NTSC
+ * and 640 for the camera, with all 243 lines per field. Also support
+ * 640x480, cropping the last three lines per field.
+ */
 static const struct evo_mode {
 	unsigned width, height, start;
 } evo_modes[] = {
 	{ 720, 486, 0x110 },
 	{ 640, 480, 0x114 },
+	{ 640, 486, 0x114 },
 };
 
 #define EVO_MAX_FRAME		(720 * 486 * 2)
@@ -60,6 +67,11 @@ struct evo_softc {
 	void			*sc_ih;
 	kmutex_t		sc_lock;
 	kcondvar_t		sc_cv;
+	struct selinfo		sc_notify;
+	bool			sc_control;
+	bool			sc_watch;
+	bool			sc_pending;
+	bool			sc_open;
 	bool			sc_running;
 	bool			sc_ready;
 	bool			sc_error;
@@ -285,6 +297,7 @@ evo_setup(device_t self)
 		goto cleanup;
 	}
 
+	selinit(&sc->sc_notify);
 	WR4(sc, BRIDGE_DIRECT_MAP, BRIDGE_HEART_WIDGET <<
 	    BRIDGE_DIRECT_WIDGET_SHIFT);
 	WR4(sc, BRIDGE_INTR_DEST_UPPER, BRIDGE_HEART_WIDGET << 16);
@@ -296,6 +309,8 @@ evo_setup(device_t self)
 	WR4(sc, BRIDGE_INTR_ENABLE, __BIT(EVO_VGI1_PIN));
 	prop_dictionary_set_uint32(device_properties(self), "evo-revision",
 	    RD4(sc, EVO_REVISION) & 0xff);
+	prop_dictionary_set_uint32(device_properties(self), "vgi1-id",
+	    RD8(sc, EVO_VGI1_A) & 0xff);
 	prop_dictionary_set_uint32(device_properties(self), "xio-widget",
 	    sc->sc_port);
 	return;
@@ -414,6 +429,10 @@ evo_thread(void *arg)
 			sc->sc_frameno ^= 1;
 		}
 		mutex_enter(&sc->sc_lock);
+		if (deliver && sc->sc_watch && !sc->sc_pending) {
+			sc->sc_pending = true;
+			selnotify(&sc->sc_notify, POLLIN | POLLRDNORM, NOTE_SUBMIT);
+		}
 	}
 	mutex_exit(&sc->sc_lock);
 	bus_dmamap_sync(sc->sc_dmat, sc->sc_map, 0, VGI1_PAGE_SIZE,
@@ -482,12 +501,26 @@ evo_bus(void *addr)
 	return "XIO";
 }
 
+/* The board has a single capture queue. Do not mix frames or formats
+ * between simultaneous native opens. */
+static int
+evo_open(void *addr, int flags)
+{
+	struct evo_softc *sc = addr;
+
+	if (sc->sc_open)
+		return EBUSY;
+	sc->sc_open = true;
+	return 0;
+}
+
 static void
 evo_close(void *addr)
 {
 	struct evo_softc *sc = addr;
 
 	sc->sc_mode = &evo_modes[0];
+	sc->sc_open = false;
 }
 
 static int
@@ -524,7 +557,9 @@ evo_get_format(void *addr, struct video_format *fmt)
 static const struct evo_mode *
 evo_select(const struct video_format *fmt)
 {
-	return &evo_modes[fmt->width != 0 && fmt->width <= 680 ? 1 : 0];
+	if (fmt->width == 0 || fmt->width > 680)
+		return &evo_modes[0];
+	return &evo_modes[fmt->height > 483 ? 2 : 1];
 }
 
 static int
@@ -575,6 +610,7 @@ evo_rate(void *addr, struct video_fract *rate)
 }
 
 static const struct video_hw_if evo_hw_if = {
+	.open = evo_open,
 	.close = evo_close,
 	.get_devname = evo_name,
 	.get_businfo = evo_bus,
@@ -589,4 +625,111 @@ static const struct video_hw_if evo_hw_if = {
 	.stop_transfer = evo_stop,
 	.get_framerate = evo_rate,
 	.set_framerate = evo_rate,
+};
+
+/*
+ * Keep the control descriptor separate from video(4). The local video
+ * service selects on this fd even when there are no clients. Polling a
+ * video(4) reader would start DMA and turn the camera on at login.
+ */
+static int
+evoctl_open(dev_t dev, int flags, int fmt, struct lwp *l)
+{
+	device_t dv = device_find_by_driver_unit_acquire("evo", minor(dev));
+	int error = 0;
+
+	if (dv == NULL)
+		return ENXIO;
+	struct evo_softc *sc = device_private(dv);
+	if (sc->sc_video == NULL) {
+		device_release(dv);
+		return ENXIO;
+	}
+	mutex_enter(&sc->sc_lock);
+	if (sc->sc_control)
+		error = EBUSY;
+	else
+		sc->sc_control = true;
+	mutex_exit(&sc->sc_lock);
+	device_release(dv);
+	return error;
+}
+
+static int
+evoctl_close(dev_t dev, int flags, int fmt, struct lwp *l)
+{
+	device_t dv = device_find_by_driver_unit_acquire("evo", minor(dev));
+
+	if (dv == NULL)
+		return ENXIO;
+	struct evo_softc *sc = device_private(dv);
+	mutex_enter(&sc->sc_lock);
+	sc->sc_control = sc->sc_watch = sc->sc_pending = false;
+	mutex_exit(&sc->sc_lock);
+	device_release(dv);
+	return 0;
+}
+
+static int
+evoctl_poll(dev_t dev, int events, struct lwp *l)
+{
+	device_t dv = device_find_by_driver_unit_acquire("evo", minor(dev));
+	int ready = 0;
+
+	if (dv == NULL)
+		return POLLHUP;
+	struct evo_softc *sc = device_private(dv);
+	mutex_enter(&sc->sc_lock);
+	if (events & (POLLIN | POLLRDNORM)) {
+		if (sc->sc_pending)
+			ready = events & (POLLIN | POLLRDNORM);
+		else
+			selrecord(l, &sc->sc_notify);
+	}
+	mutex_exit(&sc->sc_lock);
+	device_release(dv);
+	return ready;
+}
+
+static int
+evoctl_ioctl(dev_t dev, u_long cmd, void *data, int flags, struct lwp *l)
+{
+	device_t dv = device_find_by_driver_unit_acquire("evo", minor(dev));
+	int error = 0;
+
+	if (dv == NULL)
+		return ENXIO;
+	struct evo_softc *sc = device_private(dv);
+	mutex_enter(&sc->sc_lock);
+	switch (cmd) {
+	case EVOIOC_WATCH:
+		sc->sc_watch = *(uint32_t *)data != 0;
+		sc->sc_pending = false;
+		break;
+	case EVOIOC_READY:
+		*(uint32_t *)data = sc->sc_pending;
+		sc->sc_pending = false;
+		break;
+	default:
+		error = EPASSTHROUGH;
+		break;
+	}
+	mutex_exit(&sc->sc_lock);
+	device_release(dv);
+	return error;
+}
+
+const struct cdevsw evoctl_cdevsw = {
+	.d_open = evoctl_open,
+	.d_close = evoctl_close,
+	.d_read = noread,
+	.d_write = nowrite,
+	.d_ioctl = evoctl_ioctl,
+	.d_stop = nostop,
+	.d_tty = notty,
+	.d_poll = evoctl_poll,
+	.d_mmap = nommap,
+	.d_kqfilter = nokqfilter,
+	.d_discard = nodiscard,
+	.d_flag = D_OTHER | D_MPSAFE,
 };
