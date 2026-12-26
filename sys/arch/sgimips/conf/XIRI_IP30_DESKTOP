@@ -15,3 +15,7 @@ ukphy* at mii? phy ?
 pseudo-device bpfilter
 pseudo-device loop
 pseudo-device ksyms
+
+# Optional Personal Video board on a spare XIO port.
+evo0 at mainbus0 addr 0x10000000
+video* at videobus?
