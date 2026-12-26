@@ -32,6 +32,11 @@ device	vino: videobus
 attach	vino at mainbus
 file	arch/sgimips/dev/vino.c		vino
 
+# OCTANE Personal Video, XIO GIO Bridge and VGI1.
+device	evo: videobus
+attach	evo at mainbus
+file	arch/sgimips/dev/evo.c		evo
+
 device	crime
 attach	crime at mainbus
 file	arch/sgimips/dev/crime.c		crime needs-flag

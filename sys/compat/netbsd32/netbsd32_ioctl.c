@@ -64,6 +64,7 @@ __KERNEL_RCSID(0, "$NetBSD: netbsd32_ioctl.c,v 1.125 2026/05/11 10:32:28 martin 
 #include <sys/exec_elf.h>
 #include <sys/ksyms.h>
 #include <sys/drvctlio.h>
+#include <sys/videoio.h>
 #include <sys/compat_stub.h>
 
 #include <sys/vnode.h>
@@ -1502,6 +1503,28 @@ netbsd32_ioctl(struct lwp *l,
 			.data = NETBSD32PTR64(r->data),
 		};
 		error = (*fp->f_ops->fo_ioctl)(fp, CDIOCREADSUBCHANNEL, &req);
+		break;
+	}
+	case VIDIOC_G_FMT32:
+	case VIDIOC_S_FMT32:
+	case VIDIOC_TRY_FMT32: {
+		struct netbsd32_v4l2_format *f32 = (void *)data32;
+		struct v4l2_format fmt = { .type = f32->type };
+		const u_long cmd = com == VIDIOC_G_FMT32 ? VIDIOC_G_FMT :
+		    com == VIDIOC_S_FMT32 ? VIDIOC_S_FMT : VIDIOC_TRY_FMT;
+
+		CTASSERT(sizeof(fmt.fmt.pix) <= sizeof(f32->raw_data));
+		if (f32->type != V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+			error = EINVAL;
+			break;
+		}
+		if (cmd != VIDIOC_G_FMT)
+			memcpy(&fmt.fmt.pix, f32->raw_data, sizeof(fmt.fmt.pix));
+		error = (*fp->f_ops->fo_ioctl)(fp, cmd, &fmt);
+		if (error == 0) {
+			memset(f32->raw_data, 0, sizeof(f32->raw_data));
+			memcpy(f32->raw_data, &fmt.fmt.pix, sizeof(fmt.fmt.pix));
+		}
 		break;
 	}
 	case AUDIO_WSEEK32:

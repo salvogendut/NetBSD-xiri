@@ -166,6 +166,7 @@ irix_pointer(uint32_t value)
 #include <compat/irix_o32/irix_hdsp.h>
 #include <compat/irix_o32/irix_cdrom.h>
 #include <compat/irix_o32/irix_vino.h>
+#include <compat/irix_o32/irix_evo.h>
 #include <compat/irix_o32/irix_dms.h>
 #include <compat/irix_o32/irix_usema.h>
 
@@ -651,13 +652,13 @@ irix_inventory(const struct irix_o32_syssgi_args *uap, register_t *rval)
 	struct {
 		uint32_t next;
 		int32_t class, type, controller, unit, state;
-	} records[4] = {
+	} records[5] = {
 		{ .class = 3, .type = 9,	/* INV_MEMORY, INV_MAIN_MB */
 		  .state = howmany((uint64_t)physmem, (1024 * 1024) / PAGE_SIZE) },
 		{ .class = 9, .type = 5 }	/* INV_SCSI, INV_CDROM */
 	};
 	size_t count;
-	device_t vino, hal;
+	device_t vino, evo, hal;
 	uint32_t rev;
 	bool camera;
 
@@ -686,6 +687,21 @@ irix_inventory(const struct irix_o32_syssgi_args *uap, register_t *rval)
 				count++;
 			}
 			device_release(vino);
+		}
+		/* IRIX lists the first Personal Video as unit 1, but the
+		 * Video Library calls it board 0. Only report an attached
+		 * capture engine, never an empty slot or failed probe. */
+		evo = device_find_by_driver_unit_acquire("evo", 0);
+		if (evo != NULL) {
+			if (prop_dictionary_get_uint32(device_properties(evo),
+			    "evo-revision", &rev)) {
+				records[count].class = 12; /* INV_VIDEO */
+				records[count].type = 12;  /* INV_VIDEO_EVO */
+				records[count].unit = 1;
+				records[count].state = rev;
+				count++;
+			}
+			device_release(evo);
 		}
 		hal = device_find_by_driver_unit_acquire("haltwo", 0);
 		if (hal != NULL) {
@@ -3415,6 +3431,12 @@ irix_ioctl(struct lwp *l, const void *args, register_t *rval)
 	case IRIX_DMS_BLOCK_RELEASE:
 		return irix_dms_ioctl(SCARG(uap, fd), SCARG(uap, command),
 		    SCARG(uap, data), rval);
+	case IRIX_EVO_INIT:
+	case XIRI_EVO_WATCH:
+	case XIRI_EVO_READY:
+	case XIRI_EVO_FORMAT:
+		return irix_evo_ioctl(SCARG(uap, fd), SCARG(uap, command),
+		    irix_pointer(SCARG(uap, data)), rval);
 	case IRIX_VINO_SETUP:
 	case IRIX_VINO_DESTROY:
 	case IRIX_VID_GETBOARDINFO:

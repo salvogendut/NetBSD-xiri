@@ -308,17 +308,19 @@ irix_share_leave(struct proc *p)
 }
 
 /* A member holds a reference to its group throughout an interruptible wait.
- * All full-share workers join the same wait queue. Unrelated groups never do. */
+ * EVO transfer workers share the address space and descriptors (0x42).
+ * As for PR_SALL, match the backing object in this group's table only. */
 int
-irix_share_usync(struct irix_process *ip, struct irix_gate_key *key, bool wake,
-    bool one_waiter)
+irix_share_usync(struct irix_process *ip, struct irix_gate_key *key,
+    uint32_t op, bool one_waiter, register_t *retval)
 {
 	struct irix_share *g = ip->share;
 	int error = EOPNOTSUPP;
 
 	mutex_enter(&g->lock);
-	if (ip->sharemask == PR_SALL)
-		error = irix_usync_group_op(&g->usync, &g->lock, key, wake, one_waiter);
+	if (ip->sharemask == PR_SALL || ip->sharemask == (PR_SADDR | PR_SFDS))
+		error = irix_usync_group_op(&g->usync, &g->lock, key, op,
+		    one_waiter, retval);
 	mutex_exit(&g->lock);
 	return error;
 }

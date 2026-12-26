@@ -1733,8 +1733,6 @@ videoopen(dev_t dev, int flags, int ifmt, struct lwp *l)
 		return EIO;
 	}
 
-	sc->sc_stream_in.vs_flags = flags;
-
 	DPRINTF(("videoopen: flags=0x%x sc=%p parent=%p\n",
 		 flags, sc, sc->hw_dev));
 
@@ -1743,8 +1741,6 @@ videoopen(dev_t dev, int flags, int ifmt, struct lwp *l)
 		return ENXIO;
 
 	device_active(sc->sc_dev, DVA_SYSTEM);
-
-	sc->sc_opencnt++;
 
 	if (hw->open != NULL) {
 		err = hw->open(sc->hw_softc, flags);
@@ -1758,9 +1754,15 @@ videoopen(dev_t dev, int flags, int ifmt, struct lwp *l)
 
 	if (hw->get_format != NULL) {
 		err = hw->get_format(sc->hw_softc, &vs->vs_format);
-		if (err != 0)
+		if (err != 0) {
+			if (hw->open != NULL && hw->close != NULL)
+				hw->close(sc->hw_softc);
 			return err;
+		}
 	}
+	/* A refused second open must not change the active reader's flags. */
+	vs->vs_flags = flags;
+	sc->sc_opencnt++;
 	return 0;
 }
 
